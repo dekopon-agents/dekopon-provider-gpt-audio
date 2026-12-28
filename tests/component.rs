@@ -15,7 +15,7 @@ fn real_component_conforms_and_describes_cost_limits_and_delivery() {
     dekopon_provider_sdk_testkit::conformance::<GptAudio>(&component()).unwrap();
     let manifest = provider::manifest::<GptAudio>().unwrap();
     assert_eq!(manifest.command_words, ["audio"]);
-    assert_eq!(manifest.capabilities.len(), 2);
+    assert_eq!(manifest.capabilities.len(), 4);
     for (cap, name, effect, risk) in [
         (
             &manifest.capabilities[0],
@@ -29,6 +29,18 @@ fn real_component_conforms_and_describes_cost_limits_and_delivery() {
             EffectKind::ReadOnly,
             RiskLevel::Low,
         ),
+        (
+            &manifest.capabilities[2],
+            "gpt-audio.voices",
+            EffectKind::ReadOnly,
+            RiskLevel::Low,
+        ),
+        (
+            &manifest.capabilities[3],
+            "gpt-audio.speak",
+            EffectKind::ExternalWrite,
+            RiskLevel::Medium,
+        ),
     ] {
         assert_eq!(cap.id.as_str(), name);
         assert_eq!(cap.effect, effect);
@@ -38,6 +50,8 @@ fn real_component_conforms_and_describes_cost_limits_and_delivery() {
         vec!["--help"],
         vec!["generate", "--help"],
         vec!["get", "--help"],
+        vec!["voices", "--help"],
+        vec!["speak", "--help"],
     ] {
         let words = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let CommandRunOutcome::Rendered {
@@ -50,6 +64,19 @@ fn real_component_conforms_and_describes_cost_limits_and_delivery() {
         };
         assert!(stderr.is_empty());
         println!("{stdout}");
+        if args.len() == 1 || args[0] == "speak" {
+            for text in [
+                "150 words a minute",
+                "15 words in 6 seconds",
+                "audio speak --voice",
+                "subscription",
+            ] {
+                assert!(stdout.contains(text));
+            }
+        }
+        if args[0] == "voices" {
+            assert!(stdout.contains("audio voices voice_abc --sample"));
+        }
         if args.len() == 1 {
             for text in [
                 "180 seconds",
@@ -119,6 +146,12 @@ fn command_accepts_input_boundaries_and_requires_a_pipe_for_stdin() {
         (vec!["generate", "--prompt", "x", "--seconds", "NaN"], false),
         (vec!["generate", "--prompt", "-", "--seconds", "8"], false),
         (vec!["get", "ag_invalid"], false),
+        (vec!["voices", "voice_abc"], false),
+        (vec!["voices", "--sample"], false),
+        (
+            vec!["speak", "--voice", "voice_abc", "--seconds", "6", "-"],
+            false,
+        ),
     ] {
         let words = args.into_iter().map(String::from).collect::<Vec<_>>();
         let output = provider::command::<GptAudio>(&words, false);
@@ -131,5 +164,58 @@ fn command_accepts_input_boundaries_and_requires_a_pipe_for_stdin() {
             }
             CommandRunOutcome::Rendered { stderr, .. } => panic!("{stderr}"),
         }
+    }
+}
+
+#[test]
+fn invalid_voice_and_speech_inputs_never_reach_http() {
+    let length = "Provide 1 to 8,000 characters of nonblank speech text.";
+    let size = "Shorten the input so the escaped request fits in 16 KiB.";
+    let id = "Use a voice ID from audio voices, such as voice_abc.";
+    let sample = "Use audio voices to list voices or audio voices VOICE --sample to hear one.";
+    let speech = |voice: &str, text: &str| json!({"voice":voice,"seconds":6,"text":text});
+    for (input, message) in [
+        (speech("voice_abc", ""), length),
+        (speech("voice_abc", "   "), length),
+        (speech("voice_abc", &"a".repeat(8001)), length),
+        (speech("voice_abc", &"音".repeat(6000)), size),
+        (
+            json!({"voice":"voice_abc","seconds":6,"text":"Hi","style":"\n".repeat(8200)}),
+            size,
+        ),
+        (
+            json!({"voice":"voice_abc","seconds":0.11,"text":"Hi"}),
+            "Use --seconds from 0.1 to 180 in tenths of a second.",
+        ),
+        (
+            json!({"voice":"voice_abc","seconds":6,"text":"Hi","source_state":"extra"}),
+            "invalid input: source_state: unknown field",
+        ),
+        (speech("voice_", "Hi"), id),
+        (speech("other_abc", "Hi"), id),
+        (speech("voice_音", "Hi"), id),
+        (json!({"voice":"voice_a/b","sample":true}), id),
+        (json!({"voice":"voice_abc"}), sample),
+        (json!({"sample":true}), sample),
+    ] {
+        let name = if input.get("text").is_some() {
+            "gpt-audio.speak"
+        } else {
+            "gpt-audio.voices"
+        };
+        let out = Harness::<GptAudio>::get(component())
+            .call(name, input)
+            .unwrap();
+        assert_eq!(out.status, 2, "{}", out.stderr);
+        assert!(out.http_calls.is_empty());
+        assert_eq!(out.stderr.trim_end(), message);
+    }
+    for bytes in [vec![], vec![0xff], vec![b'a'; 8001]] {
+        let out = Harness::<GptAudio>::get(component())
+            .stdin(bytes)
+            .call("gpt-audio.speak", speech("voice_abc", "-"))
+            .unwrap();
+        assert_eq!(out.status, 2);
+        assert!(out.http_calls.is_empty());
     }
 }

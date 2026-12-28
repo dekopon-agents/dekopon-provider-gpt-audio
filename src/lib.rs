@@ -15,13 +15,15 @@ mod wire;
 pub struct GptAudio;
 pub struct Generate;
 pub struct Get;
+pub struct Voices;
+pub struct Speak;
 
 impl Provider for GptAudio {
     const ID: &'static str = "gpt-audio";
     const COMMAND_WORDS: &'static [&'static str] = &["audio"];
     const DESCRIPTION: &'static str = "Make and attach MP3 clips with a ChatGPT subscription";
     type Args = commands::Audio;
-    type Capabilities = (Generate, Get);
+    type Capabilities = (Generate, Get, Voices, Speak);
 
     fn propose(args: Self::Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
         commands::propose(args, stdin_piped)
@@ -61,6 +63,43 @@ impl Capability for Get {
     }
 }
 
+impl Capability for Voices {
+    type Provider = GptAudio;
+    const NAME: &'static str = "voices";
+    const DESCRIPTION: &'static str = "List ready-made voices or attach a sample MP3";
+    const EFFECT: EffectKind = EffectKind::ReadOnly;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = input::Voices;
+    type Needs = (Http, Assets);
+    type Error = Error;
+
+    fn run(input: Self::Input, needs: Self::Needs, out: &mut Stdout) -> Result<(), Error> {
+        input.validate()?;
+        let call = match &input.voice {
+            Some(id) => wire::Call::Sample(id),
+            None => wire::Call::ListVoices,
+        };
+        run(call, needs, out)
+    }
+}
+
+impl Capability for Speak {
+    type Provider = GptAudio;
+    const NAME: &'static str = "speak";
+    const DESCRIPTION: &'static str =
+        "Speak once in a chosen voice using the subscription and attach the MP3 if ready";
+    const EFFECT: EffectKind = EffectKind::ExternalWrite;
+    const RISK: RiskLevel = RiskLevel::Medium;
+    type Input = input::Speech;
+    type Needs = (Http, Assets);
+    type Error = Error;
+
+    fn run(mut input: Self::Input, needs: Self::Needs, out: &mut Stdout) -> Result<(), Error> {
+        input.resolve()?;
+        run(wire::Call::Speak(&input), needs, out)
+    }
+}
+
 fn run(
     call: wire::Call<'_>,
     (http, assets): (Http, Assets),
@@ -72,10 +111,17 @@ fn run(
         .map_err(Error::from)
         .and_then(|response| response::read(response, &call))
         .map_err(|error| call.failure(error))?;
-    let task = answer.task;
-    let seed = match call {
-        wire::Call::Generate(input) => input.seed,
-        wire::Call::Get(_) => None,
+    let (task, seed, clip) = match answer {
+        response::Answer::Voices(list) => {
+            return out
+                .write_all(list.as_bytes())
+                .map_err(|e| Error::Output(e.kind()));
+        }
+        response::Answer::Sample(wav) => {
+            mp3::attach(&http, assets, &wav.url, wav.size)?;
+            return writeln!(out, "Sample MP3 attached.").map_err(|e| Error::Output(e.kind()));
+        }
+        response::Answer::Task { task, seed, clip } => (task, seed, clip),
     };
     let mut receipt = format!("Task ID: {task}\n");
     if let Some(seed) = seed {
@@ -84,12 +130,12 @@ fn run(
     let output_error = |e: std::io::Error| Error::Output(e.kind()).collect(&task);
     // A timeout or exhausted asset budget can replace the guest's error and discard stderr.
     out.write_all(receipt.as_bytes()).map_err(output_error)?;
-    match answer.clip {
-        response::Clip::Ready { url, size } => {
-            mp3::attach(&http, assets, &url, size).map_err(|error| error.collect(&task))?;
+    match clip {
+        Some(wav) => {
+            mp3::attach(&http, assets, &wav.url, wav.size).map_err(|error| error.collect(&task))?;
             out.write_all(b"MP3 attached.\n")
         }
-        response::Clip::Pending => writeln!(out, "Wait, then run\naudio get {task}"),
+        None => writeln!(out, "Wait, then run\naudio get {task}"),
     }
     .map_err(output_error)
 }

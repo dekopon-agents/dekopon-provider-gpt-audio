@@ -1,15 +1,24 @@
-use crate::{error::Error, input::valid_task, wire::Call};
+use crate::{
+    error::Error,
+    input::{valid_task, valid_voice},
+    wire::Call,
+};
 use dekopon_provider_sdk::provider::Response;
 use serde_json::Value;
 
-pub struct Answer {
-    pub task: String,
-    pub clip: Clip,
+pub enum Answer {
+    Voices(String),
+    Sample(Wav),
+    Task {
+        task: String,
+        seed: Option<u64>,
+        clip: Option<Wav>,
+    },
 }
 
-pub enum Clip {
-    Pending,
-    Ready { url: String, size: Option<u64> },
+pub struct Wav {
+    pub url: String,
+    pub size: Option<u64>,
 }
 
 pub fn read(response: Response, call: &Call<'_>) -> Result<Answer, Error> {
@@ -52,9 +61,20 @@ pub fn read(response: Response, call: &Call<'_>) -> Result<Answer, Error> {
     if result["isError"] == true {
         return Err(rejection(&result.to_string(), Error::Rejected));
     }
-    let items = result["content"]
-        .as_array()
-        .ok_or(Error::Invalid("Missing Sound content"))?;
+    let (expected, seed) = match call {
+        Call::ListVoices => return catalog(result).map(Answer::Voices),
+        Call::Sample(_) => {
+            return wav(content(result)?)?
+                .map(Answer::Sample)
+                .ok_or(Error::Invalid(
+                    "Missing WAV preview. Choose another voice from audio voices.",
+                ));
+        }
+        Call::Generate(input) => (None, input.seed),
+        Call::Speak(_) => (None, None),
+        Call::Get(id) => (Some(*id), None),
+    };
+    let items = content(result)?;
     let reported = items
         .iter()
         .filter(|item| item["type"] == "text")
@@ -62,45 +82,101 @@ pub fn read(response: Response, call: &Call<'_>) -> Result<Answer, Error> {
         .flat_map(str::lines)
         .find_map(|line| line.trim().strip_prefix("Task ID:").map(str::trim))
         .or_else(|| result["structuredContent"]["task_id"].as_str());
-    let task = match (reported, call) {
-        (Some(id), Call::Generate(_)) if valid_task(id) => id,
-        (None, Call::Get(id)) => id,
-        (Some(id), Call::Get(expected)) if id == *expected => id,
+    let task = match (reported, expected) {
+        (Some(id), None) if valid_task(id) => id,
+        (None, Some(id)) => id,
+        (Some(id), Some(expected)) if id == expected => id,
         _ => return Err(Error::Invalid("Missing or mismatched Sound task ID")),
     };
-    let clip = match items
-        .iter()
-        .find(|item| item["type"] == "resource_link" && item["mimeType"] == "audio/wav")
-    {
-        Some(item) => {
-            let invalid = |reason| Error::Invalid(reason).collect(task);
-            let url = item["_meta"]["openai/downloadUrl"]
-                .as_str()
-                .ok_or_else(|| invalid("Missing WAV download link"))?;
-            let size = item
-                .get("size")
-                .map(|v| v.as_u64().ok_or_else(|| invalid("Invalid WAV size")))
-                .transpose()?;
-            Clip::Ready {
-                url: url.into(),
-                size,
-            }
-        }
-        None if reported.is_some() => Clip::Pending,
-        None => return Err(Error::Invalid("No clip or pending receipt")),
-    };
-    Ok(Answer {
+    let clip = wav(items).map_err(|error| error.collect(task))?;
+    if clip.is_none() && reported.is_none() {
+        return Err(Error::Invalid("No clip or pending receipt"));
+    }
+    Ok(Answer::Task {
         task: task.into(),
+        seed,
         clip,
     })
 }
 
-fn envelope(body: &str) -> Result<Value, Error> {
-    let parse = |s: &str| {
-        serde_json::from_str::<Value>(s).map_err(|_| Error::Invalid("Invalid Sound JSON"))
+fn content(result: &Value) -> Result<&[Value], Error> {
+    result["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or(Error::Invalid("Missing Sound content"))
+}
+
+fn wav(items: &[Value]) -> Result<Option<Wav>, Error> {
+    let Some(item) = items
+        .iter()
+        .find(|item| item["type"] == "resource_link" && item["mimeType"] == "audio/wav")
+    else {
+        return Ok(None);
     };
+    let url = item["_meta"]["openai/downloadUrl"]
+        .as_str()
+        .ok_or(Error::Invalid("Missing WAV download link"))?;
+    let size = item
+        .get("size")
+        .map(|v| v.as_u64().ok_or(Error::Invalid("Invalid WAV size")))
+        .transpose()?;
+    Ok(Some(Wav {
+        url: url.into(),
+        size,
+    }))
+}
+
+fn catalog(result: &Value) -> Result<String, Error> {
+    let parsed;
+    let data = if let Some(data) = result.get("structuredContent") {
+        data
+    } else {
+        let text = content(result)?
+            .iter()
+            .filter(|item| item["type"] == "text")
+            .find_map(|item| item["text"].as_str())
+            .ok_or(Error::Invalid("Missing voice list"))?;
+        parsed = parse_json(text)?;
+        &parsed
+    };
+    let voices = data
+        .get("voices")
+        .unwrap_or(data)
+        .as_array()
+        .ok_or(Error::Invalid("Invalid voice list"))?;
+    let mut list = String::new();
+    for voice in voices {
+        let id = voice
+            .get("voice_id")
+            .or_else(|| voice.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| valid_voice(id))
+            .ok_or(Error::Invalid("Invalid voice ID in Sound catalog"))?;
+        let description = voice["description"]
+            .as_str()
+            .ok_or(Error::Invalid("Missing voice description"))?;
+        let description = if description.contains("://") {
+            "[link omitted]"
+        } else {
+            description
+        };
+        list.push_str(&format!(
+            "{id} — untrusted text from Sound: {description:?}\n"
+        ));
+    }
+    if voices.is_empty() {
+        list.push_str("No ready-made voices available.\n");
+    }
+    Ok(list)
+}
+
+fn parse_json(s: &str) -> Result<Value, Error> {
+    serde_json::from_str(s).map_err(|_| Error::Invalid("Invalid Sound JSON"))
+}
+
+fn envelope(body: &str) -> Result<Value, Error> {
     if body.starts_with('{') {
-        return parse(body);
+        return parse_json(body);
     }
     let mut data = String::new();
     for line in body.lines().chain([""]) {
@@ -112,7 +188,7 @@ fn envelope(body: &str) -> Result<Value, Error> {
                 "" => {}
                 "[DONE]" => break,
                 json => {
-                    let event = parse(json)?;
+                    let event = parse_json(json)?;
                     if event["id"] == 1 {
                         return Ok(event);
                     }
@@ -139,6 +215,15 @@ fn rejection(detail: &str, fallback: Error) -> Error {
         Error::Service("Internal Sound error")
     } else if has(&["temporarily not available", "temporarily unavailable"]) {
         Error::Service("Sound is temporarily unavailable")
+    } else if has(&[
+        "unknown voice",
+        "unknown_voice",
+        "voice_not_found",
+        "invalid voice",
+        "invalid_voice",
+    ]) || (has(&["voice ", "voice_id"]) && has(&["not found", "does not exist"]))
+    {
+        Error::UnknownVoice
     } else if (has(&["tool"]) && has(&["not found"]))
         || has(&[
             "unknown tool",
@@ -161,10 +246,19 @@ mod tests {
     use dekopon_provider_sdk::provider::Failure;
 
     #[test]
+    fn a_missing_voice_tool_is_not_an_unknown_voice() {
+        assert!(matches!(
+            rejection("Tool not found: sound.get_voice", Error::Rejected),
+            Error::Unavailable
+        ));
+    }
+
+    #[test]
     fn sound_errors_keep_the_provider_codes() {
         for (detail, expected) in [
             ("moderation_blocked", "refused"),
             ("invalid_token", "upstream-unauthorized"),
+            ("voice_not_found", "upstream-rejected"),
             ("rate_limit_exceeded", "upstream-quota"),
             ("Tool not found", "upstream-rejected"),
             ("Generation timed out", "upstream-failure"),
