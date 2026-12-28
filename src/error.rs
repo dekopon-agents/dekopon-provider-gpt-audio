@@ -7,7 +7,7 @@ use dekopon_provider_sdk::{
 pub enum Error {
     #[error("{0}")]
     Input(&'static str),
-    #[error("Could not read the prompt ({0}). Pipe UTF-8 text.")]
+    #[error("Could not read the piped text ({0}). Pipe UTF-8 text.")]
     Stdin(std::io::ErrorKind),
     #[error("ChatGPT rejected the login. Ask the maintainer to sign in again.")]
     Login,
@@ -21,6 +21,8 @@ pub enum Error {
     Refused,
     #[error("Sound rejected the request. Check the description or task ID.")]
     Rejected,
+    #[error("Unknown voice. Choose a voice ID from audio voices.")]
+    UnknownVoice,
     #[error("HTTP {0}")]
     Status(u16),
     #[error("{0}")]
@@ -34,9 +36,12 @@ pub enum Error {
     #[error("{0}")]
     Invalid(&'static str),
     #[error(
-        "Sound did not return a usable answer ({0}). A clip may have been made. Do not run audio generate again blindly."
+        "Sound did not return a usable answer ({source}). A clip may have been made. Do not run audio {command} again blindly."
     )]
-    Lost(Box<Error>),
+    Lost {
+        command: &'static str,
+        source: Box<Error>,
+    },
     #[error("{source}. To collect the clip, try audio get {task}.")]
     Collect { task: String, source: Box<Error> },
     #[error("MP3 encoding failed ({0})")]
@@ -67,7 +72,7 @@ impl From<dekopon_provider_sdk::provider::HttpError> for Error {
         match error.code {
             HttpErrorCode::ResponseTooLarge => Self::TooLarge,
             HttpErrorCode::RequestTooLarge => {
-                Self::Input("Request exceeds the broker limit. Shorten the prompt.")
+                Self::Input("Request exceeds the broker limit. Shorten the input.")
             }
             // The broker can also deny a response after the POST has reached Sound.
             HttpErrorCode::Denied
@@ -90,7 +95,9 @@ impl Failure for Error {
         match self {
             Self::Input(_) | Self::Stdin(_) => Code::INVALID_INPUT,
             Self::Login => Code::new("upstream-unauthorized"),
-            Self::Unavailable | Self::Rejected => Code::new("upstream-rejected"),
+            Self::Unavailable | Self::Rejected | Self::UnknownVoice => {
+                Code::new("upstream-rejected")
+            }
             Self::Quota => Code::new("upstream-quota"),
             Self::Refused => Code::new("refused"),
             Self::Status(_)
@@ -101,7 +108,7 @@ impl Failure for Error {
             Self::TooLarge => Code::new("response-too-large"),
             Self::Invalid(_) | Self::Encode(_) => Code::new("response-invalid"),
             Self::Asset(_) => Code::new("asset-failure"),
-            Self::Lost(source) | Self::Collect { source, .. } => source.code(),
+            Self::Lost { source, .. } | Self::Collect { source, .. } => source.code(),
         }
     }
 }

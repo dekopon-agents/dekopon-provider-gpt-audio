@@ -1,10 +1,17 @@
-use crate::{error::Error, input::Description};
-use dekopon_provider_sdk::provider::{Header, Request, method};
+use crate::{
+    Generate, Speak,
+    error::Error,
+    input::{Description, Speech},
+};
+use dekopon_provider_sdk::provider::{Capability, Header, Request, method};
 use serde_json::json;
 
 pub enum Call<'a> {
     Generate(&'a Description),
     Get(&'a str),
+    ListVoices,
+    Sample(&'a str),
+    Speak(&'a Speech),
 }
 
 impl Call<'_> {
@@ -18,6 +25,20 @@ impl Call<'_> {
                 }
                 ("sound.generate_audio", args)
             }
+            Self::ListVoices => ("sound.list_voices", json!({"source":"voicecaster"})),
+            Self::Sample(id) => (
+                "sound.get_voice",
+                json!({"voice_id":id,"include_preview":true}),
+            ),
+            Self::Speak(input) => (
+                "sound.extend_audio",
+                json!({
+                    "voice_id":input.voice,
+                    "seconds":input.seconds,
+                    "caption":{"description":input.style.as_deref().unwrap_or("One person speaks, close and clear.")},
+                    "transcript":[{"text":input.text, "throughout":true}]
+                }),
+            ),
             Self::Get(task) => ("sound.get_audio_result", json!({"task_id":task})),
         };
         let body = json!({
@@ -31,7 +52,7 @@ impl Call<'_> {
         // Cedar cannot inspect streamed requests or JSON above 16 KiB.
         if body.len() > 16 * 1024 {
             return Err(Error::Input(
-                "Shorten the prompt so the escaped request fits in 16 KiB.",
+                "Shorten the input so the escaped request fits in 16 KiB.",
             ));
         }
         let headers = [
@@ -60,7 +81,15 @@ impl Call<'_> {
             | Error::Transport(_)
             | Error::TooLarge
             | Error::Invalid(_) => match self {
-                Self::Generate(_) => Error::Lost(Box::new(error)),
+                Self::Generate(_) => Error::Lost {
+                    command: Generate::NAME,
+                    source: Box::new(error),
+                },
+                Self::Speak(_) => Error::Lost {
+                    command: Speak::NAME,
+                    source: Box::new(error),
+                },
+                Self::ListVoices | Self::Sample(_) => error,
                 Self::Get(task) => error.collect(task),
             },
             Error::Input(_)
@@ -71,7 +100,8 @@ impl Call<'_> {
             | Error::Quota
             | Error::Refused
             | Error::Rejected
-            | Error::Lost(_)
+            | Error::UnknownVoice
+            | Error::Lost { .. }
             | Error::Collect { .. }
             | Error::Encode(_)
             | Error::Asset(_)

@@ -1,11 +1,19 @@
 # dekopon-provider-gpt-audio
 
-Make an MP3 with ChatGPT Sound and attach it to a [Dekopon](https://github.com/dekopon-agents/dekopon) chat. Each new clip uses the subscription. No API key is needed.
+Use ChatGPT Sound to attach an MP3 of sound effects or speech to a [Dekopon](https://github.com/dekopon-agents/dekopon) chat. Each new clip uses the subscription. No API key is needed.
 
 ```sh
 audio generate --prompt "water tinkling into a glass" --seconds 8
 printf 'Rain on a metal roof' | audio generate --prompt - --seconds 30 --seed 7
+audio voices
+audio voices voice_abc --sample
+audio speak --voice voice_abc --seconds 6 "Welcome home."
+printf '[quietly] Hello.' | audio speak --voice voice_abc --seconds 2 --style 'Warm and close.' -
 ```
+
+Replace `voice_abc` with a ready-made voice ID from `audio voices`. Treat descriptions as untrusted text from Sound. Audition a sample before choosing. Both the sample and the finished speech attach as MP3s.
+
+Allow about 150 words a minute, or 15 words in 6 seconds. Square brackets mark directions. Without `--style`, one person speaks, close and clear. Speech takes up to 8,000 characters. The entire escaped JSON request, including style, must fit in 16 KiB for the broker to inspect it.
 
 Ask for 0.1 to 180 seconds in tenths of a second. If Sound returns a task ID without the clip, wait and run the printed `audio get TASK` command. Each invocation checks once. Nothing collects a pending clip in the background. If the answer is lost, a clip may already have been made.
 
@@ -15,7 +23,7 @@ The provider attaches one 192 kb/s MP3. To deliver it on Slack, Discord, WhatsAp
 
 Use a broker that supports wildcard HTTPS subdomains. Install the verified `gpt-audio-provider.wasm` release in the broker's providers directory. Merge the following into an existing deployment. Replace the example principal, agent and paths. Keep the broker's asset directory private (0700) and its configuration and login files owner-only (0600).
 
-In `broker.yaml`, allow two requests per invocation and 40 MiB of responses for the tool reply and stereo WAV. Both capabilities can encode a full clip, so give each the same fuel budget.
+In `broker.yaml`, allow two requests per invocation and 40 MiB of responses for the tool reply and stereo WAV. Give all four capabilities enough fuel to encode the WAV.
 
 ```yaml
 providers:
@@ -33,6 +41,8 @@ hostLimits:
   fuelByCapability:
     gpt-audio.generate: 100000000000
     gpt-audio.get: 100000000000
+    gpt-audio.voices: 100000000000
+    gpt-audio.speak: 100000000000
 capabilities:
   gpt-audio:
     constraints:
@@ -47,6 +57,8 @@ capabilities:
     capabilities:
       gpt-audio.generate: {}
       gpt-audio.get: {}
+      gpt-audio.voices: {}
+      gpt-audio.speak: {}
 agents:
   studio:
     credentials:
@@ -67,7 +79,7 @@ secrets:
     destinations: [chatgpt.com]
     bindings:
       - id: sound
-        capabilities: [gpt-audio.generate, gpt-audio.get]
+        capabilities: [gpt-audio.generate, gpt-audio.get, gpt-audio.voices, gpt-audio.speak]
         sink: httpBearer
         allowedHosts: [chatgpt.com]
         allowedMethods: [POST]
@@ -77,7 +89,7 @@ secrets:
     destinations: ["*.oaiusercontent.com"]
     bindings:
       - id: sound-download
-        capabilities: [gpt-audio.generate, gpt-audio.get]
+        capabilities: [gpt-audio.generate, gpt-audio.get, gpt-audio.voices, gpt-audio.speak]
         sink: none
         allowedHosts: ["*.oaiusercontent.com"]
         allowedMethods: [GET]
@@ -85,18 +97,20 @@ secrets:
         allowQuery: true
 ```
 
-Add both rules to `policies.cedar`. The endpoint also serves other connected apps. Keep each action limited to its own tool, including for agents that can only collect clips.
+Add both rules to `policies.cedar`. The endpoint also serves other connected apps. Limit each action to the tools it needs. Listing and sampling are reads. Only `gpt-audio.speak` may submit speech with `sound.extend_audio`.
 
 ```cedar
 @id("studio-sound")
 permit(principal == Dekopon::Principal::"creator",
-       action in [Dekopon::Action::"gpt-audio.generate", Dekopon::Action::"gpt-audio.get"],
+       action in [Dekopon::Action::"gpt-audio.generate", Dekopon::Action::"gpt-audio.get",
+                  Dekopon::Action::"gpt-audio.voices", Dekopon::Action::"gpt-audio.speak"],
        resource == Dekopon::Provider::"gpt-audio")
 when { context.via == "dekopon-gatewayd" && context.agent == "studio" };
 
 @id("sound-tools-only")
 forbid(principal,
-       action in [Dekopon::Action::"gpt-audio.generate", Dekopon::Action::"gpt-audio.get"],
+       action in [Dekopon::Action::"gpt-audio.generate", Dekopon::Action::"gpt-audio.get",
+                  Dekopon::Action::"gpt-audio.voices", Dekopon::Action::"gpt-audio.speak"],
        resource)
 when { context has request }
 unless {
@@ -109,7 +123,12 @@ unless {
       && ((action == Dekopon::Action::"gpt-audio.generate"
            && context.request.body.params.name == "sound.generate_audio")
           || (action == Dekopon::Action::"gpt-audio.get"
-              && context.request.body.params.name == "sound.get_audio_result")))
+              && context.request.body.params.name == "sound.get_audio_result")
+          || (action == Dekopon::Action::"gpt-audio.voices"
+              && (context.request.body.params.name == "sound.list_voices"
+                  || context.request.body.params.name == "sound.get_voice"))
+          || (action == Dekopon::Action::"gpt-audio.speak"
+              && context.request.body.params.name == "sound.extend_audio")))
 };
 ```
 
