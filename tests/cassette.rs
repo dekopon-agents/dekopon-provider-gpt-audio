@@ -21,9 +21,19 @@ const TASK: &str = "audiogen_0123456789abcdef0123456789abcdef";
 const WAV: &str = "https://clip.oaiusercontent.com/sound.wav?sig=private";
 const DAT: &str = "https://extra.oaiusercontent.com/clip.dat?sig=private";
 const ANSWER: u64 = 40 << 20;
+const REQUEST: u64 = 24 << 10;
 const MEMORY: usize = 512 << 20;
 const FUEL: u64 = 100_000_000_000;
 const GENERATE: &[&str] = &["generate", "--prompt", "water", "--seconds", "4"];
+const PIPED: &[&str] = &[
+    "generate",
+    "--prompt",
+    "-",
+    "--seconds",
+    "4.1",
+    "--seed",
+    "7",
+];
 
 static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
 static REGISTRY: LazyLock<BrokerProviderRegistry> = LazyLock::new(|| {
@@ -53,6 +63,15 @@ struct Output {
 }
 
 fn replay(args: &[&str], api: Response, download: Option<Vec<u8>>) -> Output {
+    replay_with_budget(args, api, download.map(|bytes| reply(200, bytes)), ANSWER)
+}
+
+fn replay_with_budget(
+    args: &[&str],
+    api: Response,
+    download: Option<Response>,
+    asset_budget: u64,
+) -> Output {
     let piped = args.contains(&"-");
     let words = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let CommandRunOutcome::Proposed {
@@ -94,7 +113,7 @@ fn replay(args: &[&str], api: Response, download: Option<Vec<u8>>) -> Output {
                     allowed_hosts: vec!["chatgpt.com".into(), "clip.oaiusercontent.com".into()],
                     allowed_methods: vec!["POST".into(), "GET".into()],
                     max_requests: 2,
-                    max_request_bytes: 16384,
+                    max_request_bytes: REQUEST,
                     max_response_bytes: ANSWER,
                     allow_plaintext_loopback: false,
                     propagate_trace: false,
@@ -115,14 +134,14 @@ fn replay(args: &[&str], api: Response, download: Option<Vec<u8>>) -> Output {
         ),
         (
             "clip.oaiusercontent.com".into(),
-            reply(200, download.unwrap_or_default()),
+            download.unwrap_or_else(|| reply(500, "unexpected download")),
         ),
         2,
     );
     let root = tempfile::tempdir().unwrap();
     let imports = TestImports {
         http_transport: Some(transport.clone()),
-        assets: Some(AssetDirectory::new(root.path().to_owned(), ANSWER)),
+        assets: Some(AssetDirectory::new(root.path().to_owned(), asset_budget)),
         ..Default::default()
     };
     let (writer, mut reader) = UnixStream::pair().unwrap();
@@ -148,6 +167,7 @@ fn replay(args: &[&str], api: Response, download: Option<Vec<u8>>) -> Output {
     reader.read_to_string(&mut stdout).unwrap();
     let (stderr, assets) = match result {
         Ok(out) => {
+            assert_ne!(asset_budget, 0);
             assert_eq!(out.http_calls.len(), expected);
             let usage = out.usage.unwrap();
             assert!(usage.fuel <= FUEL && usage.peak_memory_bytes <= MEMORY as u64);
@@ -156,12 +176,17 @@ fn replay(args: &[&str], api: Response, download: Option<Vec<u8>>) -> Output {
             (out.stderr, out.assets)
         }
         Err(failure) => {
-            let BrokerHostError::ProviderFailure { status, stderr, .. } = *failure.error else {
-                panic!("{}", failure.error)
-            };
-            assert_eq!(status, 1);
-            assert!(!stderr.is_empty() && stdout.is_empty());
             assert_eq!(failure.http_calls.len(), expected);
+            let stderr = match *failure.error {
+                BrokerHostError::AssetOverBudget if asset_budget == 0 => String::new(),
+                BrokerHostError::ProviderFailure { status, stderr, .. } => {
+                    assert_ne!(asset_budget, 0);
+                    assert_eq!(status, 1);
+                    assert!(!stderr.is_empty());
+                    stderr
+                }
+                other => panic!("{other}"),
+            };
             (stderr, AssetOutputs::default())
         }
     };
@@ -201,8 +226,9 @@ fn verify_requests(requests: &[dekopon_http_host::test_transport::ObservedReques
         );
     }
     let (name, args) = if generate {
+        let prompt = if piped { "water" } else { args[2] };
         let mut arguments =
-            json!({"caption":{"description":"water"},"seconds":args[4].parse::<f64>().unwrap()});
+            json!({"caption":{"description":prompt},"seconds":args[4].parse::<f64>().unwrap()});
         if piped {
             arguments["seed"] = 7.into();
         }
@@ -327,27 +353,57 @@ fn ready_and_longest_clips_decode_under_budget() {
 }
 
 #[test]
+fn full_asset_budget_preserves_the_receipt_without_claiming_attachment() {
+    let bytes = wav(4);
+    let out = replay_with_budget(PIPED, ready(WAV, bytes.len()), Some(reply(200, bytes)), 0);
+    assert_eq!(out.stdout, format!("Task ID: {TASK}\nSeed: 7\n"));
+    assert!(out.stderr.is_empty() && out.assets.attached.is_empty());
+}
+
+#[test]
+fn expired_download_keeps_the_receipt_and_suggests_collection() {
+    for args in [GENERATE, &["get", TASK]] {
+        let out = replay_with_budget(args, ready(WAV, 768044), Some(reply(403, WAV)), ANSWER);
+        assert_eq!(out.stdout, format!("Task ID: {TASK}\n"));
+        assert_eq!(
+            out.stderr,
+            format!("HTTP 403. To collect the clip, try audio get {TASK}.\n")
+        );
+    }
+}
+
+#[test]
+fn request_grant_fits_four_thousand_four_byte_characters() {
+    assert!(
+        include_str!("../README.md")
+            .lines()
+            .any(|line| line.trim() == format!("maxRequestBytes: {REQUEST}"))
+    );
+    let args = [
+        "generate",
+        "--prompt",
+        &"💧".repeat(4000),
+        "--seconds",
+        "180",
+    ];
+    let pending = json!({"jsonrpc":"2.0","id":1,"result":{"content":[receipt()]}});
+    let out = replay(&args, reply(200, pending.to_string()), None);
+    assert_eq!(
+        out.stdout,
+        format!("Task ID: {TASK}\nWait, then run\naudio get {TASK}\n")
+    );
+}
+
+#[test]
 fn pending_stream_prints_the_one_get_that_collects_the_clip() {
     let event = json!({"jsonrpc":"2.0","id":1,"result":{"content":[receipt()]}});
     let api = reply(
         200,
         format!(
-            ": keepalive\r\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"progress\"}}\r\n\r\nevent: message\r\ndata: {event}\r\n\r\n"
+            ": keepalive\r\ndata:\r\n\r\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"progress\"}}\r\n\r\nevent: message\r\ndata: {event}\r\n\r\n"
         ),
     );
-    let out = replay(
-        &[
-            "generate",
-            "--prompt",
-            "-",
-            "--seconds",
-            "4.1",
-            "--seed",
-            "7",
-        ],
-        api,
-        None,
-    );
+    let out = replay(PIPED, api, None);
     assert!(out.stderr.is_empty() && out.assets.attached.is_empty());
     assert_eq!(
         out.stdout,
@@ -366,14 +422,40 @@ fn pending_stream_prints_the_one_get_that_collects_the_clip() {
 
 #[test]
 fn failures_do_not_replay_generation_or_expose_links() {
-    let blocked = json!({"jsonrpc":"2.0", "id":1, "result":{
-        "isError":true, "content":[{"type":"text","text":format!("moderation_blocked {WAV}")}]
-    }});
+    let tool_error = |detail: &str| {
+        reply(
+            200,
+            json!({"jsonrpc":"2.0", "id":1, "result":{
+                "isError":true, "content":[{"type":"text","text":format!("{detail} {WAV}")}]
+            }})
+            .to_string(),
+        )
+    };
     let missing = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":WAV}});
     for (response, message) in [
         (
-            reply(200, blocked.to_string()),
+            tool_error("moderation_blocked"),
             "Sound blocked this clip. The decision is final. Do not retry or rephrase the request.",
+        ),
+        (
+            tool_error("Invalid caption.description: water in a blocked drain"),
+            "Sound rejected the request. Check the description or task ID.",
+        ),
+        (
+            reply(403, "Sorry, you have been blocked"),
+            "ChatGPT rejected the login. Ask the maintainer to sign in again.",
+        ),
+        (
+            tool_error("Generation timed out"),
+            "Sound did not return a usable answer (Sound timed out). A clip may have been made. Do not run audio generate again blindly.",
+        ),
+        (
+            tool_error("Internal error while generating audio"),
+            "Sound did not return a usable answer (Internal Sound error). A clip may have been made. Do not run audio generate again blindly.",
+        ),
+        (
+            tool_error("Sound generation is temporarily not available"),
+            "Sound did not return a usable answer (Sound is temporarily unavailable). A clip may have been made. Do not run audio generate again blindly.",
         ),
         (
             reply(429, WAV),
@@ -401,10 +483,9 @@ fn failures_do_not_replay_generation_or_expose_links() {
             "Sound did not return a usable answer (HTTP 502). A clip may have been made. Do not run audio generate again blindly.",
         ),
     ] {
-        assert_eq!(
-            replay(GENERATE, response, None).stderr,
-            format!("{message}\n")
-        );
+        let out = replay(GENERATE, response, None);
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr, format!("{message}\n"));
     }
 }
 

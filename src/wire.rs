@@ -55,12 +55,14 @@ impl Call<'_> {
 
     pub fn failure(&self, error: Error) -> Error {
         match error {
-            Error::Status(_) | Error::Transport(_) | Error::TooLarge | Error::Invalid(_) => {
-                match self {
-                    Self::Generate(_) => Error::Lost(Box::new(error)),
-                    Self::Get(task) => error.collect(task),
-                }
-            }
+            Error::Status(_)
+            | Error::Service(_)
+            | Error::Transport(_)
+            | Error::TooLarge
+            | Error::Invalid(_) => match self {
+                Self::Generate(_) => Error::Lost(Box::new(error)),
+                Self::Get(task) => error.collect(task),
+            },
             Error::Input(_)
             | Error::BeforeSend(_)
             | Error::Stdin(_)

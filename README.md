@@ -41,7 +41,7 @@ capabilities:
         allowedHosts: [chatgpt.com, "*.oaiusercontent.com"]
         allowedMethods: [POST, GET]
         maxRequests: 2
-        maxRequestBytes: 16384
+        maxRequestBytes: 24576
         maxResponseBytes: 41943040
       asset: { attach: true }
     capabilities:

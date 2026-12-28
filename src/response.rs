@@ -20,9 +20,14 @@ pub fn read(response: Response, call: &Call<'_>) -> Result<Answer, Error> {
         _ if response.body.len() > 256 * 1024 => return Err(Error::TooLarge),
         200..=299 => {}
         400..=499 => {
+            let fallback = if response.status == 403 {
+                Error::Login
+            } else {
+                Error::Rejected
+            };
             return Err(rejection(
-                response.status,
                 &String::from_utf8_lossy(&response.body),
+                fallback,
             ));
         }
         status => return Err(Error::Status(status)),
@@ -36,15 +41,16 @@ pub fn read(response: Response, call: &Call<'_>) -> Result<Answer, Error> {
         if error["code"] == -32601 {
             return Err(Error::Unavailable);
         }
-        let failure = rejection(200, &error.to_string());
-        if matches!(failure, Error::Rejected) && error["code"] == -32603 {
-            return Err(Error::Invalid("Internal Sound error"));
-        }
-        return Err(failure);
+        let fallback = if error["code"] == -32603 {
+            Error::Service("Internal Sound error")
+        } else {
+            Error::Rejected
+        };
+        return Err(rejection(&error.to_string(), fallback));
     }
     let result = &message["result"];
     if result["isError"] == true {
-        return Err(rejection(200, &result.to_string()));
+        return Err(rejection(&result.to_string(), Error::Rejected));
     }
     let items = result["content"]
         .as_array()
@@ -102,12 +108,15 @@ fn envelope(body: &str) -> Result<Value, Error> {
             data.push_str(value);
             data.push('\n');
         } else if line.is_empty() && !data.is_empty() {
-            if data.trim() == "[DONE]" {
-                break;
-            }
-            let event = parse(&data)?;
-            if event["id"] == 1 {
-                return Ok(event);
+            match data.trim() {
+                "" => {}
+                "[DONE]" => break,
+                json => {
+                    let event = parse(json)?;
+                    if event["id"] == 1 {
+                        return Ok(event);
+                    }
+                }
             }
             data.clear();
         }
@@ -115,35 +124,34 @@ fn envelope(body: &str) -> Result<Value, Error> {
     Err(Error::Invalid("No Sound reply"))
 }
 
-fn rejection(status: u16, detail: &str) -> Error {
+fn rejection(detail: &str, fallback: Error) -> Error {
     let detail = detail.to_ascii_lowercase();
     let has = |markers: &[&str]| markers.iter().any(|marker| detail.contains(marker));
-    if has(&[
-        "moderation_blocked",
-        "content_policy",
-        "safety",
-        "blocked",
-        "refused",
-    ]) {
+    if has(&["moderation_blocked", "content_policy", "safety policy"]) {
         Error::Refused
     } else if has(&["rate_limit", "rate limit", "quota"]) {
         Error::Quota
     } else if has(&["unauthorized", "invalid_token"]) {
         Error::Login
+    } else if has(&["timed out", "timeout"]) {
+        Error::Service("Sound timed out")
+    } else if has(&["internal error", "internal_error"]) {
+        Error::Service("Internal Sound error")
+    } else if has(&["temporarily not available", "temporarily unavailable"]) {
+        Error::Service("Sound is temporarily unavailable")
     } else if (has(&["tool"]) && has(&["not found"]))
         || has(&[
             "unknown tool",
             "tool_not_found",
-            "not available",
             "not enabled",
             "no access",
+            "not available to",
+            "not available for",
         ])
     {
         Error::Unavailable
-    } else if status == 403 {
-        Error::Login
     } else {
-        Error::Rejected
+        fallback
     }
 }
 
@@ -154,13 +162,14 @@ mod tests {
 
     #[test]
     fn sound_errors_keep_the_provider_codes() {
-        for (status, detail, expected) in [
-            (400, "moderation_blocked", "refused"),
-            (403, "invalid_token", "upstream-unauthorized"),
-            (200, "rate_limit_exceeded", "upstream-quota"),
-            (200, "Tool not found", "upstream-rejected"),
+        for (detail, expected) in [
+            ("moderation_blocked", "refused"),
+            ("invalid_token", "upstream-unauthorized"),
+            ("rate_limit_exceeded", "upstream-quota"),
+            ("Tool not found", "upstream-rejected"),
+            ("Generation timed out", "upstream-failure"),
         ] {
-            assert_eq!(rejection(status, detail).code().as_str(), expected);
+            assert_eq!(rejection(detail, Error::Rejected).code().as_str(), expected);
         }
     }
 }

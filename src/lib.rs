@@ -77,19 +77,21 @@ fn run(
         wire::Call::Generate(input) => input.seed,
         wire::Call::Get(_) => None,
     };
-    let mut result = format!("Task ID: {task}\n");
+    let mut receipt = format!("Task ID: {task}\n");
     if let Some(seed) = seed {
-        result.push_str(&format!("Seed: {seed}\n"));
+        receipt.push_str(&format!("Seed: {seed}\n"));
     }
+    let output_error = |e: std::io::Error| Error::Output(e.kind()).collect(&task);
+    // A timeout or exhausted asset budget can replace the guest's error and discard stderr.
+    out.write_all(receipt.as_bytes()).map_err(output_error)?;
     match answer.clip {
         response::Clip::Ready { url, size } => {
             mp3::attach(&http, assets, &url, size).map_err(|error| error.collect(&task))?;
-            result.push_str("MP3 attached.\n");
+            out.write_all(b"MP3 attached.\n")
         }
-        response::Clip::Pending => result.push_str(&format!("Wait, then run\naudio get {task}\n")),
+        response::Clip::Pending => writeln!(out, "Wait, then run\naudio get {task}"),
     }
-    out.write_all(result.as_bytes())
-        .map_err(|e| Error::Output(e.kind()).collect(&task))
+    .map_err(output_error)
 }
 
 mod export {

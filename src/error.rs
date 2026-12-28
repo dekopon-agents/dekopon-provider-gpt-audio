@@ -23,6 +23,8 @@ pub enum Error {
     Rejected,
     #[error("HTTP {0}")]
     Status(u16),
+    #[error("{0}")]
+    Service(&'static str),
     #[error("Request could not be sent ({0}). Ask the maintainer to check the broker and network")]
     BeforeSend(HttpErrorCode),
     #[error("HTTP request failed ({0})")]
@@ -67,11 +69,12 @@ impl From<dekopon_provider_sdk::provider::HttpError> for Error {
             HttpErrorCode::RequestTooLarge => {
                 Self::Input("Request exceeds the broker limit. Shorten the prompt.")
             }
-            HttpErrorCode::Timeout | HttpErrorCode::Protocol | HttpErrorCode::Internal => {
-                Self::Transport(error.code)
-            }
+            // The broker can also deny a response after the POST has reached Sound.
             HttpErrorCode::Denied
-            | HttpErrorCode::HostCallLimit
+            | HttpErrorCode::Timeout
+            | HttpErrorCode::Protocol
+            | HttpErrorCode::Internal => Self::Transport(error.code),
+            HttpErrorCode::HostCallLimit
             | HttpErrorCode::Dns
             | HttpErrorCode::Connect
             | HttpErrorCode::Tls
@@ -90,9 +93,11 @@ impl Failure for Error {
             Self::Unavailable | Self::Rejected => Code::new("upstream-rejected"),
             Self::Quota => Code::new("upstream-quota"),
             Self::Refused => Code::new("refused"),
-            Self::Status(_) | Self::BeforeSend(_) | Self::Transport(_) | Self::Output(_) => {
-                Code::new("upstream-failure")
-            }
+            Self::Status(_)
+            | Self::Service(_)
+            | Self::BeforeSend(_)
+            | Self::Transport(_)
+            | Self::Output(_) => Code::new("upstream-failure"),
             Self::TooLarge => Code::new("response-too-large"),
             Self::Invalid(_) | Self::Encode(_) => Code::new("response-invalid"),
             Self::Asset(_) => Code::new("asset-failure"),
@@ -108,14 +113,15 @@ mod tests {
     use dekopon_provider_sdk::provider::HttpError;
 
     #[test]
-    fn generation_distinguishes_denial_from_lost_answers() {
+    fn generation_warns_when_dispatch_cannot_be_ruled_out() {
         let input = Description {
             prompt: "water".into(),
             seconds: 1.0,
             seed: None,
         };
         for (code, expected, uncertain) in [
-            (HttpErrorCode::Denied, "upstream-failure", false),
+            (HttpErrorCode::Denied, "upstream-failure", true),
+            (HttpErrorCode::Connect, "upstream-failure", false),
             (HttpErrorCode::RequestTooLarge, "invalid-input", false),
             (HttpErrorCode::Timeout, "upstream-failure", true),
             (HttpErrorCode::ResponseTooLarge, "response-too-large", true),
