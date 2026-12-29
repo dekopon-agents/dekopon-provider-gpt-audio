@@ -22,24 +22,25 @@ pub struct Wav {
 }
 
 pub fn read(response: Response, call: &Call<'_>) -> Result<Answer, Error> {
-    match response.status {
-        401 => return Err(Error::Login),
-        429 => return Err(Error::Quota),
-        408 => return Err(Error::Status(408)),
-        _ if response.body.len() > 256 * 1024 => return Err(Error::TooLarge),
-        200..=299 => {}
-        400..=499 => {
-            let fallback = if response.status == 403 {
-                Error::Login
-            } else {
-                Error::Rejected
-            };
-            return Err(rejection(
-                &String::from_utf8_lossy(&response.body),
-                fallback,
-            ));
+    match (call, response.status) {
+        (Call::ListVoices | Call::Sample(_), status @ (408 | 500..=599)) => {
+            return Err(Error::VoicesStatus(status));
         }
-        status => return Err(Error::Status(status)),
+        (_, 401) => return Err(Error::Login),
+        (_, 429) => return Err(rate_limit(&response)),
+        (_, 408) => return Err(Error::Status(408)),
+        _ if response.body.len() > 256 * 1024 => return Err(Error::TooLarge),
+        (_, 200..=299) => {}
+        (_, 400..=499) => {
+            let body = String::from_utf8_lossy(&response.body);
+            let json = serde_json::from_slice::<Value>(&response.body);
+            let message = match &json {
+                Ok(value) => value["error"]["message"].as_str(),
+                Err(_) => None,
+            };
+            return Err(rejection(&body, message, &response, call, None));
+        }
+        (_, status) => return Err(Error::Status(status)),
     }
     let body = str::from_utf8(&response.body).map_err(|_| Error::Invalid("Invalid UTF-8 reply"))?;
     let message = envelope(body.trim())?;
@@ -47,19 +48,26 @@ pub fn read(response: Response, call: &Call<'_>) -> Result<Answer, Error> {
         return Err(Error::Invalid("Mismatched JSON-RPC reply"));
     }
     if let Some(error) = message.get("error") {
-        if error["code"] == -32601 {
-            return Err(Error::Unavailable);
-        }
-        let fallback = if error["code"] == -32603 {
-            Error::Service("Internal Sound error")
-        } else {
-            Error::Rejected
-        };
-        return Err(rejection(&error.to_string(), fallback));
+        return Err(rejection(
+            &error.to_string(),
+            error["message"].as_str(),
+            &response,
+            call,
+            error["code"].as_i64(),
+        ));
     }
     let result = &message["result"];
     if result["isError"] == true {
-        return Err(rejection(&result.to_string(), Error::Rejected));
+        let first = result["content"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["type"] == "text"));
+        return Err(rejection(
+            &result.to_string(),
+            first.and_then(|item| item["text"].as_str()),
+            &response,
+            call,
+            None,
+        ));
     }
     let (expected, seed) = match call {
         Call::ListVoices => return catalog(result).map(Answer::Voices),
@@ -155,11 +163,7 @@ fn catalog(result: &Value) -> Result<String, Error> {
         let description = voice["description"]
             .as_str()
             .ok_or(Error::Invalid("Missing voice description"))?;
-        let description = if description.contains("://") {
-            "[link omitted]"
-        } else {
-            description
-        };
+        let description = omit_link(description);
         list.push_str(&format!(
             "{id} — untrusted text from Sound: {description:?}\n"
         ));
@@ -200,13 +204,77 @@ fn envelope(body: &str) -> Result<Value, Error> {
     Err(Error::Invalid("No Sound reply"))
 }
 
-fn rejection(detail: &str, fallback: Error) -> Error {
+fn omit_link(text: &str) -> &str {
+    if text.contains("://") {
+        "[link omitted]"
+    } else {
+        text
+    }
+}
+
+#[derive(Debug)]
+pub struct Reason(String);
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        write!(f, ": {}", self.0)
+    }
+}
+
+fn reason(message: Option<&str>) -> Reason {
+    let clean = message
+        .unwrap_or("")
+        .replace(|c: char| c.is_control() && !c.is_whitespace(), "");
+    let mut chars = clean
+        .split_whitespace()
+        .map(omit_link)
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1);
+    let mut line: String = chars.by_ref().take(240).collect();
+    if chars.next().is_some() {
+        line.pop();
+        line.push('…');
+    } else if line.ends_with('.') {
+        line.pop();
+    }
+    Reason(line)
+}
+
+fn rate_limit(response: &Response) -> Error {
+    if let Some(header) = response
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("retry-after"))
+        && let Ok(value) = str::from_utf8(header.value.trim_ascii())
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(seconds) = value.parse()
+    {
+        return Error::RetryAfter(seconds);
+    }
+    Error::RateLimited
+}
+
+fn rejection(
+    detail: &str,
+    message: Option<&str>,
+    response: &Response,
+    call: &Call<'_>,
+    rpc_code: Option<i64>,
+) -> Error {
+    if rpc_code == Some(-32601) {
+        return Error::Unavailable;
+    }
     let detail = detail.to_ascii_lowercase();
     let has = |markers: &[&str]| markers.iter().any(|marker| detail.contains(marker));
     if has(&["moderation_blocked", "content_policy", "safety policy"]) {
         Error::Refused
-    } else if has(&["rate_limit", "rate limit", "quota"]) {
-        Error::Quota
+    } else if has(&["rate_limit", "rate limit"]) {
+        rate_limit(response)
+    } else if has(&["quota"]) {
+        Error::Quota(reason(message))
     } else if has(&["unauthorized", "invalid_token"]) {
         Error::Login
     } else if has(&["timed out", "timeout"]) {
@@ -235,8 +303,20 @@ fn rejection(detail: &str, fallback: Error) -> Error {
         ])
     {
         Error::Unavailable
+    } else if rpc_code == Some(-32603) {
+        Error::Service("Internal Sound error")
+    } else if response.status == 403 {
+        Error::Forbidden(reason(message))
     } else {
-        fallback
+        Error::Rejected {
+            reason: reason(message),
+            check: match call {
+                Call::Generate(_) => " Check the description and seconds.",
+                Call::Speak(_) => " Check the text, voice and seconds.",
+                Call::Get(_) => " Check the task ID.",
+                Call::ListVoices | Call::Sample(_) => "",
+            },
+        }
     }
 }
 
@@ -245,10 +325,19 @@ mod tests {
     use super::*;
     use dekopon_provider_sdk::provider::Failure;
 
+    fn tool_error(detail: &str) -> Error {
+        let response = Response {
+            status: 200,
+            headers: vec![],
+            body: vec![],
+        };
+        rejection(detail, Some(detail), &response, &Call::ListVoices, None)
+    }
+
     #[test]
     fn a_missing_voice_tool_is_not_an_unknown_voice() {
         assert!(matches!(
-            rejection("Tool not found: sound.get_voice", Error::Rejected),
+            tool_error("Tool not found: sound.get_voice"),
             Error::Unavailable
         ));
     }
@@ -260,10 +349,12 @@ mod tests {
             ("invalid_token", "upstream-unauthorized"),
             ("voice_not_found", "upstream-rejected"),
             ("rate_limit_exceeded", "upstream-quota"),
+            ("quota", "upstream-quota"),
+            ("bad argument", "upstream-rejected"),
             ("Tool not found", "upstream-rejected"),
             ("Generation timed out", "upstream-failure"),
         ] {
-            assert_eq!(rejection(detail, Error::Rejected).code().as_str(), expected);
+            assert_eq!(tool_error(detail).code().as_str(), expected);
         }
     }
 }

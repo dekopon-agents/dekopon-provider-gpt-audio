@@ -111,9 +111,13 @@ impl Call<'_> {
             | Error::Stdin(_)
             | Error::Login
             | Error::Unavailable
-            | Error::Quota
+            | Error::RateLimited
+            | Error::RetryAfter(_)
+            | Error::Quota(_)
+            | Error::Forbidden(_)
+            | Error::VoicesStatus(_)
             | Error::Refused
-            | Error::Rejected
+            | Error::Rejected { .. }
             | Error::UnknownVoice
             | Error::Lost { .. }
             | Error::Collect { .. }

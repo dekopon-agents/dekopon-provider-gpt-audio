@@ -8,7 +8,7 @@ use dekopon_capability::{
     broker::AuthorizationGate,
 };
 use dekopon_core::{Actor, TraceId};
-use dekopon_http_host::{Response, asset::AssetDirectory, test_transport::Transport};
+use dekopon_http_host::{Header, Response, asset::AssetDirectory, test_transport::Transport};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -80,6 +80,16 @@ fn replay_with_budget(
     api: Response,
     download: Option<Response>,
     asset_budget: u64,
+) -> Output {
+    invoke(args, api, download, asset_budget, 1)
+}
+
+fn invoke(
+    args: &[&str],
+    api: Response,
+    download: Option<Response>,
+    asset_budget: u64,
+    failure_status: u8,
 ) -> Output {
     let piped = args.contains(&"-");
     let words = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -182,7 +192,7 @@ fn replay_with_budget(
                 BrokerHostError::AssetOverBudget if asset_budget == 0 => String::new(),
                 BrokerHostError::ProviderFailure { status, stderr, .. } => {
                     assert_ne!(asset_budget, 0);
-                    assert_eq!(status, 1);
+                    assert_eq!(status, failure_status);
                     assert!(!stderr.is_empty());
                     stderr
                 }
@@ -464,64 +474,175 @@ fn tool_error(detail: &str) -> Response {
     }))
 }
 
+fn check_failure(args: &[&str], api: Response, status: u8, message: &str) {
+    let out = invoke(args, api, None, ANSWER, status);
+    assert!(out.stdout.is_empty() && out.assets.attached.is_empty());
+    assert_eq!(out.stderr, format!("{message}\n"));
+}
+
 #[test]
 fn failures_do_not_replay_generation_or_expose_links() {
     let missing = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":WAV}});
-    for (response, message) in [
+    for (response, status, message) in [
         (
-            tool_error("moderation_blocked"),
+            tool_error("moderation_blocked: more private text"),
+            1,
             "Sound blocked this clip. The decision is final. Do not retry or rephrase the request.",
         ),
         (
             tool_error("Invalid caption.description: water in a blocked drain"),
-            "Sound rejected the request. Check the description or task ID.",
+            1,
+            "Sound rejected the request: Invalid caption.description: water in a blocked drain [link omitted]. Check the description and seconds.",
         ),
         (
             reply(403, "Sorry, you have been blocked"),
-            "ChatGPT rejected the login. Ask the maintainer to sign in again.",
+            1,
+            "Sound refused access (HTTP 403). Ask the maintainer.",
         ),
         (
             tool_error("Generation timed out"),
+            5,
             "Sound did not return a usable answer (Sound timed out). A clip may have been made. Do not run audio generate again blindly.",
         ),
         (
             tool_error("Internal error while generating audio"),
+            5,
             "Sound did not return a usable answer (Internal Sound error). A clip may have been made. Do not run audio generate again blindly.",
         ),
         (
             tool_error("Sound generation is temporarily not available"),
+            5,
             "Sound did not return a usable answer (Sound is temporarily unavailable). A clip may have been made. Do not run audio generate again blindly.",
         ),
         (
             reply(429, WAV),
+            75,
             "Sound is rate limited. Wait before trying again.",
         ),
         (
             reply(200, missing.to_string()),
+            1,
             "This login lacks Sound access. Ask the maintainer for a subscription with Sound.",
         ),
         (
             reply(401, WAV),
+            1,
             "ChatGPT rejected the login. Ask the maintainer to sign in again.",
         ),
         // The transport records the POST before it fails to construct this response.
         (
             reply(0, WAV),
+            5,
             "Sound did not return a usable answer (HTTP request failed (protocol)). A clip may have been made. Do not run audio generate again blindly.",
         ),
         (
             reply(200, ""),
+            5,
             "Sound did not return a usable answer (No Sound reply). A clip may have been made. Do not run audio generate again blindly.",
         ),
         (
             reply(502, WAV),
+            5,
             "Sound did not return a usable answer (HTTP 502). A clip may have been made. Do not run audio generate again blindly.",
         ),
     ] {
-        let out = replay(GENERATE, response, None);
-        assert!(out.stdout.is_empty());
-        assert_eq!(out.stderr, format!("{message}\n"));
+        check_failure(GENERATE, response, status, message);
     }
+}
+
+#[test]
+fn refusals_show_only_the_reason_and_the_relevant_inputs() {
+    let bad = json!({"error":{"message":"Bad duration.","data":"private"}});
+    let old = json!({"jsonrpc":"2.0","id":1,"error":{"message":"Task expired","data":"private"}});
+    let voices = result(json!({"isError":true,"content":[
+        {"type":"resource_link","text":"private"},
+        {"type":"text","text":"Catalog empty"}, receipt()
+    ]}));
+    for (args, response, message) in [
+        (
+            SPEAK,
+            reply(400, bad.to_string()),
+            "Sound rejected the request: Bad duration. Check the text, voice and seconds.",
+        ),
+        (
+            &["get", TASK],
+            reply(200, format!("data: {old}\n\n")),
+            "Sound rejected the request: Task expired. Check the task ID.",
+        ),
+        (
+            &["voices"],
+            voices,
+            "Sound rejected the request: Catalog empty.",
+        ),
+        (SAMPLE, reply(400, "private"), "Sound rejected the request."),
+        (
+            GENERATE,
+            reply(403, bad.to_string()),
+            "Sound refused access (HTTP 403): Bad duration. Ask the maintainer.",
+        ),
+        (
+            SPEAK,
+            reply(401, bad.to_string()),
+            "ChatGPT rejected the login. Ask the maintainer to sign in again.",
+        ),
+        (
+            SPEAK,
+            tool_error("Monthly quota reached"),
+            "The ChatGPT subscription's Sound allowance looks used up: Monthly quota reached [link omitted]. A short wait won't help.",
+        ),
+        (
+            &["voices"],
+            reply(503, WAV),
+            "Sound answered HTTP 503. No clip was asked for, so trying again costs nothing.",
+        ),
+        (
+            SAMPLE,
+            reply(408, WAV),
+            "Sound answered HTTP 408. No clip was asked for, so trying again costs nothing.",
+        ),
+    ] {
+        check_failure(args, response, 1, message);
+    }
+}
+
+#[test]
+fn rate_limits_only_pass_on_numeric_waits() {
+    for (mut response, delay, message) in [
+        (
+            reply(429, WAV),
+            "36",
+            "Sound is rate limited. Try again after 36 seconds.",
+        ),
+        (
+            tool_error("rate_limit_exceeded"),
+            "12",
+            "Sound is rate limited. Try again after 12 seconds.",
+        ),
+        (
+            reply(429, WAV),
+            "private",
+            "Sound is rate limited. Wait before trying again.",
+        ),
+    ] {
+        response.headers.push(Header {
+            name: "Retry-After".into(),
+            value: delay.into(),
+        });
+        check_failure(GENERATE, response, 75, message);
+    }
+}
+
+#[test]
+fn reason_is_one_short_line_without_signed_links() {
+    let detail = format!("Bad\n({WAV})\t\u{1b}{}", "音".repeat(1000));
+    let out = replay(&["voices"], tool_error(&detail), None);
+    assert_eq!(
+        out.stderr,
+        format!(
+            "Sound rejected the request: Bad [link omitted] {}….\n",
+            "音".repeat(220)
+        )
+    );
 }
 
 #[test]
@@ -644,31 +765,33 @@ fn speech_attaches_now_or_prints_one_collection_command() {
 
 #[test]
 fn voice_failures_do_not_replay_or_expose_links() {
-    for (args, response, message) in [
+    for (args, response, status, message) in [
         (
             SAMPLE,
             tool_error("voice_not_found"),
+            1,
             "Unknown voice. Choose a voice ID from audio voices.",
         ),
         (
             SPEAK,
             tool_error("Unknown voice"),
+            1,
             "Unknown voice. Choose a voice ID from audio voices.",
         ),
         (
             SPEAK,
             tool_error("moderation_blocked"),
+            1,
             "Sound blocked this clip. The decision is final. Do not retry or rephrase the request.",
         ),
         (
             SPEAK,
             reply(502, WAV),
+            5,
             "Sound did not return a usable answer (HTTP 502). A clip may have been made. Do not run audio speak again blindly.",
         ),
     ] {
-        let out = replay(args, response, None);
-        assert!(out.stdout.is_empty() && out.assets.attached.is_empty());
-        assert_eq!(out.stderr, format!("{message}\n"));
+        check_failure(args, response, status, message);
     }
 }
 
