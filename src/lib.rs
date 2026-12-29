@@ -51,7 +51,7 @@ impl Capability for Get {
     type Provider = GptAudio;
     const NAME: &'static str = "get";
     const DESCRIPTION: &'static str = "Check an existing task once and attach the finished clip";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
+    const EFFECT: EffectKind = EffectKind::LocalWrite;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = input::Task;
     type Needs = (Http, Assets);
