@@ -1,3 +1,4 @@
+use crate::response::Reason;
 use dekopon_provider_sdk::{
     asset,
     provider::{Code, Failure, HttpErrorCode},
@@ -14,13 +15,23 @@ pub enum Error {
     #[error("This login lacks Sound access. Ask the maintainer for a subscription with Sound.")]
     Unavailable,
     #[error("Sound is rate limited. Wait before trying again.")]
-    Quota,
+    RateLimited,
+    #[error("Sound is rate limited. Try again after {0} seconds.")]
+    RetryAfter(u64),
+    #[error(
+        "The ChatGPT subscription's Sound allowance looks used up{0}. A short wait won't help."
+    )]
+    Quota(Reason),
     #[error(
         "Sound blocked this clip. The decision is final. Do not retry or rephrase the request."
     )]
     Refused,
-    #[error("Sound rejected the request. Check the description or task ID.")]
-    Rejected,
+    #[error("Sound rejected the request{reason}.{check}")]
+    Rejected { reason: Reason, check: &'static str },
+    #[error("Sound refused access (HTTP 403){0}. Ask the maintainer.")]
+    Forbidden(Reason),
+    #[error("Sound answered HTTP {0}. No clip was asked for, so trying again costs nothing.")]
+    VoicesStatus(u16),
     #[error("Unknown voice. Choose a voice ID from audio voices.")]
     UnknownVoice,
     #[error("HTTP {0}")]
@@ -96,13 +107,15 @@ impl Failure for Error {
     fn code(&self) -> Code {
         match self {
             Self::Input(_) | Self::Stdin(_) => Code::INVALID_INPUT,
-            Self::Login => Code::new("upstream-unauthorized"),
-            Self::Unavailable | Self::Rejected | Self::UnknownVoice => {
+            Self::Login | Self::Forbidden(_) => Code::new("upstream-unauthorized"),
+            Self::Unavailable | Self::Rejected { .. } | Self::UnknownVoice => {
                 Code::new("upstream-rejected")
             }
-            Self::Quota => Code::new("upstream-quota"),
+            Self::RateLimited | Self::RetryAfter(_) => Code::new("upstream-quota").exiting(75),
+            Self::Quota(_) => Code::new("upstream-quota"),
             Self::Refused => Code::new("refused"),
-            Self::Status(_)
+            Self::VoicesStatus(_)
+            | Self::Status(_)
             | Self::Service(_)
             | Self::BeforeSend(_)
             | Self::Transport(_)
@@ -110,7 +123,8 @@ impl Failure for Error {
             Self::TooLarge => Code::new("response-too-large"),
             Self::Invalid(_) | Self::Encode(_) | Self::Opus(_) => Code::new("response-invalid"),
             Self::Asset(_) => Code::new("asset-failure"),
-            Self::Lost { source, .. } | Self::Collect { source, .. } => source.code(),
+            Self::Lost { source, .. } => source.code().exiting(5),
+            Self::Collect { source, .. } => source.code(),
         }
     }
 }
