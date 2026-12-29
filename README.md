@@ -1,6 +1,6 @@
 # dekopon-provider-gpt-audio
 
-Use ChatGPT Sound to attach sound effects or speech to a [Dekopon](https://github.com/dekopon-agents/dekopon) chat. Each new clip uses the subscription. No API key is needed.
+Use ChatGPT Sound to attach sound effects or speech to a [Dekopon](https://github.com/dekopon-agents/dekopon) chat. Each new clip uses the subscription. No API key is needed. [Check the broker example offline](#check-sound-offline) before using a subscription.
 
 ```sh
 audio generate --prompt "water tinkling into a glass" --seconds 8
@@ -19,124 +19,41 @@ Ask for 0.1 to 180 seconds in tenths of a second. If Sound returns a task ID wit
 
 To deliver the attachment on Slack, Discord, WhatsApp or Telegram, use the separate asset provider and its `asset.send` grant. Substitute the attachment's number in `asset send chat-asset:1`.
 
-## Broker setup
+## Check Sound offline
 
-Use a broker that supports wildcard HTTPS subdomains. Install the verified `gpt-audio-provider.wasm` release in the broker's providers directory. Merge the following into an existing deployment. Replace the example principal, agent and paths. Keep the broker's asset directory private (0700) and its configuration and login files owner-only (0600).
+Put [`dekopon-brokerd`](https://github.com/dekopon-agents/dekopon/releases/latest) on your PATH. From the repository root, [build the component](#build-and-test-offline) or place a verified `gpt-audio-provider.wasm` release there. No gateway, account or running broker is needed.
 
-In `broker.yaml`, allow two requests per invocation and 40 MiB of responses for the tool reply and stereo WAV. Give all four capabilities enough fuel to encode the WAV.
-
-```yaml
-providers:
-  - providers/gpt-audio-provider.wasm
-secretMapPath: secret-map.yaml
-policiesPath: policies.cedar
-assets:
-  rootPath: /var/lib/dekopon/assets
-  maxInFlightBytes: 67108864
-hostLimits:
-  maxHttpResponseBytes: 41943040
-  maxTimeoutMs: 240000
-  maxMemoryBytes: 536870912
-  maxTotalMemoryBytes: 536870912
-  fuelByCapability:
-    gpt-audio.generate: 100000000000
-    gpt-audio.get: 100000000000
-    gpt-audio.voices: 100000000000
-    gpt-audio.speak: 100000000000
-capabilities:
-  gpt-audio:
-    constraints:
-      timeoutMs: 240000
-      http:
-        allowedHosts: [chatgpt.com, "*.oaiusercontent.com"]
-        allowedMethods: [POST, GET]
-        maxRequests: 2
-        maxRequestBytes: 24576
-        maxResponseBytes: 41943040
-      asset: { attach: true }
-    capabilities:
-      gpt-audio.generate: {}
-      gpt-audio.get: {}
-      gpt-audio.voices: {}
-      gpt-audio.speak: {}
-agents:
-  studio:
-    credentials:
-      gpt-audio:
-        default: ["drn:secret:chatgpt/sound", "drn:secret:sound/download"]
+```sh
+sh examples/sound/check.sh
 ```
 
-Use the broker's ChatGPT subscription login with Sound access. If needed, create one with `dekopon-gatewayd auth chatgpt login --auth-file /var/lib/dekopon/sound.json`. If it already has a secret-map entry, add the first binding to that entry and use its DRN above.
+The [exercise](examples/sound/check.sh) copies the component, [broker configuration](examples/sound/broker.yaml), [secret map](examples/sound/secret-map.yaml) and [Cedar policy](examples/sound/policies.cedar) into a private temporary directory. It creates a synthetic login and runs `dekopon-brokerd check --materialized broker.yaml` (tested with 0.223.0). Expect `POST httpBearer` and `GET none` for each action, then `ok`. This checks local files and bindings without sending a request or making audio.
 
-In `secret-map.yaml`, bind the login only to the exact POST path. The second entry permits a GET with a signed query and no credential. Signed links can appear in the broker's request trace. Treat that trace as private.
+## Choose Sound access
 
-```yaml
-apiVersion: dekopon.dev/secret-map/v1alpha1
-mapRevision: sound
-secrets:
-  - drn: drn:secret:chatgpt/sound
-    source: { kind: chatgptSubscription, authFile: /var/lib/dekopon/sound.json }
-    destinations: [chatgpt.com]
-    bindings:
-      - id: sound
-        capabilities: [gpt-audio.generate, gpt-audio.get, gpt-audio.voices, gpt-audio.speak]
-        sink: httpBearer
-        allowedHosts: [chatgpt.com]
-        allowedMethods: [POST]
-        allowedPaths: [{ match: exact, path: /backend-api/ps/mcp }]
-        allowQuery: false
-  - drn: drn:secret:sound/download
-    destinations: ["*.oaiusercontent.com"]
-    bindings:
-      - id: sound-download
-        capabilities: [gpt-audio.generate, gpt-audio.get, gpt-audio.voices, gpt-audio.speak]
-        sink: none
-        allowedHosts: ["*.oaiusercontent.com"]
-        allowedMethods: [GET]
-        allowedPaths: [{ match: segmentPrefix, path: / }]
-        allowQuery: true
-```
+The example lets the synthetic principal `creator` prompt `studio` through the gateway and use all four actions. For voice lookup alone, keep only `gpt-audio.voices` in the `studio-sound` permit. Keep the `sound-tools-only` forbid intact. Other apps share the same endpoint.
 
-Add both rules to `policies.cedar`. The endpoint also serves other connected apps. Limit each action to the tools it needs. Listing and sampling are reads. Only `gpt-audio.speak` may submit speech with `sound.extend_audio`.
+| Action | Allowed Sound tool | What it does |
+| --- | --- | --- |
+| `gpt-audio.voices` | `sound.list_voices`, `sound.get_voice` | Read the catalog or attach a preview with `--sample`. |
+| `gpt-audio.generate` | `sound.generate_audio` | Spend subscription allowance on a new clip. |
+| `gpt-audio.speak` | `sound.extend_audio` | Spend subscription allowance on new speech. |
+| `gpt-audio.get` | `sound.get_audio_result` | Check an existing task and attach the clip if ready. |
 
-```cedar
-@id("studio-sound")
-permit(principal == Dekopon::Principal::"creator",
-       action in [Dekopon::Action::"gpt-audio.generate", Dekopon::Action::"gpt-audio.get",
-                  Dekopon::Action::"gpt-audio.voices", Dekopon::Action::"gpt-audio.speak"],
-       resource == Dekopon::Provider::"gpt-audio")
-when { context.via == "dekopon-gatewayd" && context.agent == "studio" };
+Grant `gpt-audio.get` alongside generation or speech to collect pending results. Listing voices uses only the authenticated POST. Samples and ready clips also need the signed GET and permission to attach. Only the separate `asset.send` grant allows delivery.
 
-@id("sound-tools-only")
-forbid(principal,
-       action in [Dekopon::Action::"gpt-audio.generate", Dekopon::Action::"gpt-audio.get",
-                  Dekopon::Action::"gpt-audio.voices", Dekopon::Action::"gpt-audio.speak"],
-       resource)
-when { context has request }
-unless {
-  (context.request.method == "GET" && context.request.url.host like "*.oaiusercontent.com")
-  || (context.request.method == "POST"
-      && context.request.url.host == "chatgpt.com"
-      && context.request.url.path == "/backend-api/ps/mcp"
-      && context.request has body
-      && context.request.body.method == "tools/call"
-      && ((action == Dekopon::Action::"gpt-audio.generate"
-           && context.request.body.params.name == "sound.generate_audio")
-          || (action == Dekopon::Action::"gpt-audio.get"
-              && context.request.body.params.name == "sound.get_audio_result")
-          || (action == Dekopon::Action::"gpt-audio.voices"
-              && (context.request.body.params.name == "sound.list_voices"
-                  || context.request.body.params.name == "sound.get_voice"))
-          || (action == Dekopon::Action::"gpt-audio.speak"
-              && context.request.body.params.name == "sound.extend_audio")))
-};
-```
+## Use a broker login
 
-Run `dekopon-brokerd check --materialized broker.yaml`, restart the broker and allow `audio` in the agent's instructions. See [Dekopon authorization](https://github.com/dekopon-agents/dekopon/blob/main/docs/authorization.md) for session and shared-room grants.
+Use a broker-owned ChatGPT subscription with Sound access. Follow [Dekopon authorization](https://github.com/dekopon-agents/dekopon/blob/main/docs/authorization.md) for session and shared-room grants. Adapt the example UID, subject, principal, agent and paths to your deployment. Keep the secret map outside any broker YAML fragment directory and point `secretMapPath` to it. Keep files owner-only (0600) and the asset and login directories private (0700).
+
+- **First binding.** Use the map's `drn:secret:chatgpt/sound` entry. Point its `chatgptSubscription` source at the absolute path of the broker's login file in a directory it can write.
+- **Existing subscription.** Find the `chatgptSubscription` entry for `chatgpt.com`. Append only the `id: sound` binding to its `bindings`. Preserve its source, destinations and other bindings. Only one entry can own the auth file. For example, if its DRN is `drn:secret:chatgpt/studio`, use that instead of `drn:secret:chatgpt/sound` in the agent's `credentials.gpt-audio.default` list.
+
+In both cases keep `drn:secret:sound/download` as a separate entry and the second default. The broker adds `Authorization` and `ChatGPT-Account-Id` only to the POST at `chatgpt.com/backend-api/ps/mcp` without a query. The GET to a subdomain of `oaiusercontent.com` carries a signed query and neither header (`sink: none`). Keep signed links and any traces containing them private.
 
 ## Build and test offline
 
-With [provider-workflows](https://github.com/dekopon-agents/provider-workflows) checked out alongside this repository and its pinned wasm-tools installed, run the component tests with synthetic responses.
+With [provider-workflows](https://github.com/dekopon-agents/provider-workflows) checked out alongside this repository, install Rust via rustup, jq and the [pinned wasm-tools](https://github.com/dekopon-agents/provider-workflows/blob/main/.github/workflows/ci.yml). The first command builds the component. The second runs the tests with synthetic responses.
 
 ```sh
 ../provider-workflows/build.sh
