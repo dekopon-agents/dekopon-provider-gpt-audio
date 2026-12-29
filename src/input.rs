@@ -131,6 +131,14 @@ pub struct Speech {
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
+    /// Attach a voice note for a phone chat instead of an MP3
+    #[arg(long)]
+    #[serde(
+        default,
+        rename = "voiceNote",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub voice_note: bool,
     /// Speak 1 to 8,000 characters, or use - for piped text
     #[schemars(length(min = 1, max = SPEECH_CHARACTERS))]
     pub text: String,
@@ -161,6 +169,10 @@ pub struct Task {
     #[arg(value_name = "TASK")]
     #[schemars(regex(pattern = "^(?:ag|audiogen)_[a-f0-9]{32}$"))]
     pub task_id: String,
+    /// Collect pending speech as a voice note instead of an MP3
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice_note: bool,
 }
 
 impl Task {

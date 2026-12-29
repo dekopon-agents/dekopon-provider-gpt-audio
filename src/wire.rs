@@ -1,20 +1,34 @@
 use crate::{
     Generate, Speak,
+    audio::Format,
     error::Error,
-    input::{Description, Speech},
+    input::{Description, Speech, Task},
 };
 use dekopon_provider_sdk::provider::{Capability, Header, Request, method};
 use serde_json::json;
 
 pub enum Call<'a> {
     Generate(&'a Description),
-    Get(&'a str),
+    Get(&'a Task),
     ListVoices,
     Sample(&'a str),
     Speak(&'a Speech),
 }
 
 impl Call<'_> {
+    pub fn format(&self) -> Format {
+        let voice_note = match self {
+            Self::Speak(input) => input.voice_note,
+            Self::Get(task) => task.voice_note,
+            Self::Generate(_) | Self::ListVoices | Self::Sample(_) => false,
+        };
+        if voice_note {
+            Format::VoiceNote
+        } else {
+            Format::Mp3
+        }
+    }
+
     pub fn request(&self) -> Result<Request, Error> {
         let (name, arguments) = match self {
             Self::Generate(input) => {
@@ -39,7 +53,7 @@ impl Call<'_> {
                     "transcript":[{"text":input.text, "throughout":true}]
                 }),
             ),
-            Self::Get(task) => ("sound.get_audio_result", json!({"task_id":task})),
+            Self::Get(task) => ("sound.get_audio_result", json!({"task_id":task.task_id})),
         };
         let body = json!({
             "jsonrpc": "2.0",
@@ -90,7 +104,7 @@ impl Call<'_> {
                     source: Box::new(error),
                 },
                 Self::ListVoices | Self::Sample(_) => error,
-                Self::Get(task) => error.collect(task),
+                Self::Get(task) => error.collect(self.format().collection(&task.task_id)),
             },
             Error::Input(_)
             | Error::BeforeSend(_)
@@ -104,6 +118,7 @@ impl Call<'_> {
             | Error::Lost { .. }
             | Error::Collect { .. }
             | Error::Encode(_)
+            | Error::Opus(_)
             | Error::Asset(_)
             | Error::Output(_) => error,
         }

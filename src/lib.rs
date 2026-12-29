@@ -5,10 +5,10 @@ use dekopon_provider_sdk::{
 use error::Error;
 use std::io::Write;
 
+mod audio;
 mod commands;
 mod error;
 mod input;
-mod mp3;
 mod response;
 mod wire;
 
@@ -21,7 +21,7 @@ pub struct Speak;
 impl Provider for GptAudio {
     const ID: &'static str = "gpt-audio";
     const COMMAND_WORDS: &'static [&'static str] = &["audio"];
-    const DESCRIPTION: &'static str = "Make and attach MP3 clips with a ChatGPT subscription";
+    const DESCRIPTION: &'static str = "Make and attach audio clips with a ChatGPT subscription";
     type Args = commands::Audio;
     type Capabilities = (Generate, Get, Voices, Speak);
 
@@ -50,7 +50,7 @@ impl Capability for Generate {
 impl Capability for Get {
     type Provider = GptAudio;
     const NAME: &'static str = "get";
-    const DESCRIPTION: &'static str = "Check an existing task once and attach the finished MP3";
+    const DESCRIPTION: &'static str = "Check an existing task once and attach the finished clip";
     const EFFECT: EffectKind = EffectKind::LocalWrite;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = input::Task;
@@ -59,7 +59,7 @@ impl Capability for Get {
 
     fn run(input: Self::Input, needs: Self::Needs, out: &mut Stdout) -> Result<(), Error> {
         input.validate()?;
-        run(wire::Call::Get(&input.task_id), needs, out)
+        run(wire::Call::Get(&input), needs, out)
     }
 }
 
@@ -87,7 +87,7 @@ impl Capability for Speak {
     type Provider = GptAudio;
     const NAME: &'static str = "speak";
     const DESCRIPTION: &'static str =
-        "Speak once in a chosen voice using the subscription and attach the MP3 if ready";
+        "Use the subscription to speak in a chosen voice and attach an MP3 or voice note";
     const EFFECT: EffectKind = EffectKind::ExternalWrite;
     const RISK: RiskLevel = RiskLevel::Medium;
     type Input = input::Speech;
@@ -111,6 +111,7 @@ fn run(
         .map_err(Error::from)
         .and_then(|response| response::read(response, &call))
         .map_err(|error| call.failure(error))?;
+    let format = call.format();
     let (task, seed, clip) = match answer {
         response::Answer::Voices(list) => {
             return out
@@ -118,8 +119,8 @@ fn run(
                 .map_err(|e| Error::Output(e.kind()));
         }
         response::Answer::Sample(wav) => {
-            mp3::attach(&http, assets, &wav.url, wav.size)?;
-            return writeln!(out, "Sample MP3 attached.").map_err(|e| Error::Output(e.kind()));
+            let label = format.attach(&http, assets, &wav)?;
+            return writeln!(out, "Sample {label} attached.").map_err(|e| Error::Output(e.kind()));
         }
         response::Answer::Task { task, seed, clip } => (task, seed, clip),
     };
@@ -127,15 +128,16 @@ fn run(
     if let Some(seed) = seed {
         receipt.push_str(&format!("Seed: {seed}\n"));
     }
-    let output_error = |e: std::io::Error| Error::Output(e.kind()).collect(&task);
+    let collect = |error: Error| error.collect(format.collection(&task));
+    let output_error = |e: std::io::Error| collect(Error::Output(e.kind()));
     // A timeout or exhausted asset budget can replace the guest's error and discard stderr.
     out.write_all(receipt.as_bytes()).map_err(output_error)?;
     match clip {
         Some(wav) => {
-            mp3::attach(&http, assets, &wav.url, wav.size).map_err(|error| error.collect(&task))?;
-            out.write_all(b"MP3 attached.\n")
+            let label = format.attach(&http, assets, &wav).map_err(collect)?;
+            writeln!(out, "{label} attached.")
         }
-        None => writeln!(out, "Wait, then run\naudio get {task}"),
+        None => writeln!(out, "Wait, then run\n{}", format.collection(&task)),
     }
     .map_err(output_error)
 }

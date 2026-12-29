@@ -68,12 +68,17 @@ fn real_component_conforms_and_describes_cost_limits_and_delivery() {
             for text in [
                 "150 words a minute",
                 "15 words in 6 seconds",
-                "audio speak --voice",
+                "audio speak --voice voice_abc --seconds 6 --voice-note",
+                "Use --voice-note for a phone chat. Otherwise speech attaches as MP3.",
                 "subscription",
             ] {
                 assert!(stdout.contains(text));
             }
         }
+        assert_eq!(
+            stdout.contains("--voice-note"),
+            matches!(args[0], "--help" | "speak" | "get")
+        );
         if args[0] == "voices" {
             assert!(stdout.contains("audio voices voice_abc --sample"));
         }

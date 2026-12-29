@@ -235,14 +235,17 @@ fn verify_requests(requests: &[dekopon_http_host::test_transport::ObservedReques
             }
             ("sound.generate_audio", arguments)
         }
-        ["get", _] => ("sound.get_audio_result", json!({"task_id":TASK})),
+        ["get", _] | ["get", _, "--voice-note"] => {
+            ("sound.get_audio_result", json!({"task_id":TASK}))
+        }
         ["voices"] => ("sound.list_voices", json!({"source":"voicecaster"})),
         ["voices", id, "--sample"] => (
             "sound.get_voice",
             json!({"voice_id":id,"include_preview":true}),
         ),
         ["speak", "--voice", id, "--seconds", seconds, ..] => {
-            let (text, style) = match &args[5..] {
+            let tail = &args[5..];
+            let (text, style) = match tail.strip_prefix(&["--voice-note"]).unwrap_or(tail) {
                 ["--style", style, "-"] => ("water", *style),
                 [text] => (*text, "One person speaks, close and clear."),
                 _ => panic!("unexpected speech arguments"),
@@ -292,15 +295,20 @@ fn ready(address: &str, size: usize) -> Response {
     reply(200, body.to_string())
 }
 
-fn wav(seconds: u32) -> Vec<u8> {
+fn wav_header(seconds: u32) -> Vec<u8> {
     let n = 192000 * seconds;
     let mut data = Vec::with_capacity(n as usize + 44);
     data.extend(b"RIFF");
     data.extend((36 + n).to_le_bytes());
     data.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xbb\0\0\0\xee\x02\0\x04\0\x10\0data");
     data.extend(n.to_le_bytes());
+    data
+}
+
+fn wav(seconds: u32) -> Vec<u8> {
+    let mut data = wav_header(seconds);
     let mut x = 42u32;
-    for _ in 0..n / 2 {
+    for _ in 0..96_000 * seconds {
         x ^= x << 13;
         x ^= x >> 17;
         x ^= x << 5;
@@ -315,19 +323,24 @@ fn check_mp3(out: Output, seconds: usize) {
     check_audio(&out.assets, seconds);
 }
 
-fn check_audio(assets: &AssetOutputs, seconds: usize) {
+fn attachment(assets: &AssetOutputs, mime: &str) -> Vec<u8> {
     assert!(assets.sent.is_empty());
     let [asset] = assets.attached.as_slice() else {
         panic!("expected one attachment")
     };
-    assert_eq!(asset.content_type, "audio/mpeg");
+    assert_eq!(asset.content_type, mime);
     assert!(asset.bytes < 8 << 20);
-    assert!((asset.bytes as usize).abs_diff(seconds * 24000) <= 3 * 576);
     let mut bytes = vec![0; asset.bytes as usize];
     assets.files[asset.descriptor as usize]
         .file()
         .read_exact_at(&mut bytes, 0)
         .unwrap();
+    bytes
+}
+
+fn check_audio(assets: &AssetOutputs, seconds: usize) {
+    let bytes = attachment(assets, "audio/mpeg");
+    assert!(bytes.len().abs_diff(seconds * 24000) <= 3 * 576);
     let (packets, remainder) = bytes.as_chunks::<576>();
     assert!(remainder.is_empty());
     for packet in packets {
@@ -353,7 +366,7 @@ fn check_audio(assets: &AssetOutputs, seconds: usize) {
     }
     println!(
         "{seconds}s, {} bytes, {samples} samples per channel",
-        asset.bytes
+        bytes.len()
     );
     assert!(audible);
     assert!((seconds * 48000..=seconds * 48000 + 3 * 1152).contains(&samples));
@@ -657,4 +670,133 @@ fn voice_failures_do_not_replay_or_expose_links() {
         assert!(out.stdout.is_empty() && out.assets.attached.is_empty());
         assert_eq!(out.stderr, format!("{message}\n"));
     }
+}
+
+fn check_note(out: Output, seconds: usize) {
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        format!("Task ID: {TASK}\nVoice note attached.\n")
+    );
+    let bytes = attachment(&out.assets, "audio/ogg");
+    assert_eq!(&bytes[..4], b"OggS");
+    let start = 27 + usize::from(bytes[26]);
+    assert_eq!(&bytes[start..start + 10], b"OpusHead\x01\x01");
+    let (pcm, head) = ruopus::decode_ogg_opus(&bytes).unwrap();
+    assert_eq!((head.channel_count, head.input_sample_rate), (1, 48_000));
+    assert_eq!(pcm.len(), seconds * 48_000);
+    for half in pcm.chunks(pcm.len().div_ceil(2)) {
+        assert!(half[4800..].iter().any(|v| v.abs() > 0.05));
+    }
+    let bps = bytes.len() * 8 / seconds;
+    println!("{seconds}s, {bps} b/s, {} samples", pcm.len());
+    assert!((30_000..=35_000).contains(&bps));
+}
+
+#[test]
+fn minute_of_speech_decodes_as_mono_opus_under_budget() {
+    // Alternate two synthetic vowels, first on the left channel alone, then on the right.
+    let mut bytes = wav_header(60);
+    for second in 0..60 {
+        for i in 0..48_000 {
+            let t = std::f32::consts::TAU * i as f32 / 48_000.0;
+            let (f1, f2) = if i < 24_000 {
+                (750.0, 1200.0)
+            } else {
+                (300.0, 2250.0)
+            };
+            let envelope = t.sin().abs();
+            let voice = (150.0 * t).sin() + (f1 * t).sin() + 0.5 * (f2 * t).sin();
+            let sample = (9000.0 * voice * envelope) as i16;
+            let frame = if second < 30 {
+                [sample, 0]
+            } else {
+                [0, sample]
+            };
+            for channel in frame {
+                bytes.extend(channel.to_le_bytes());
+            }
+        }
+    }
+    let args = [
+        "speak",
+        "--voice",
+        "voice_abc",
+        "--seconds",
+        "60",
+        "--voice-note",
+        "Welcome home.",
+    ];
+    check_note(replay(&args, ready(WAV, bytes.len()), Some(bytes)), 60);
+}
+
+#[test]
+fn piped_voice_notes_keep_the_format_through_recovery() {
+    let speak = &[
+        "speak",
+        "--voice",
+        "voice_abc",
+        "--seconds",
+        "6",
+        "--voice-note",
+        "--style",
+        "Warm.",
+        "-",
+    ][..];
+    let get = &["get", TASK, "--voice-note"][..];
+    for args in [speak, get] {
+        let out = replay(args, result(json!({"content":[receipt()]})), None);
+        assert!(out.stderr.is_empty() && out.assets.attached.is_empty());
+        assert_eq!(
+            out.stdout,
+            format!("Task ID: {TASK}\nWait, then run\naudio get {TASK} --voice-note\n")
+        );
+        let out = replay_with_budget(args, ready(WAV, 768044), Some(reply(403, WAV)), ANSWER);
+        assert_eq!(
+            out.stderr,
+            format!("HTTP 403. To collect the clip, try audio get {TASK} --voice-note.\n")
+        );
+        let bytes = wav(6);
+        check_note(replay(args, ready(WAV, bytes.len()), Some(bytes)), 6);
+    }
+    let out = replay(get, reply(502, WAV), None);
+    assert_eq!(
+        out.stderr,
+        format!("HTTP 502. To collect the clip, try audio get {TASK} --voice-note.\n")
+    );
+    let mut missing: Value = serde_json::from_slice(&ready(WAV, 768044).body).unwrap();
+    missing["result"]["content"][0]["_meta"] = Value::Null;
+    let out = replay(speak, reply(200, missing.to_string()), None);
+    assert_eq!(
+        out.stderr,
+        format!(
+            "Missing WAV download link. To collect the clip, try audio get {TASK} --voice-note.\n"
+        )
+    );
+}
+
+#[test]
+fn voice_note_trims_a_partial_frame_and_rejects_truncated_pcm() {
+    let get = &["get", TASK, "--voice-note"];
+    let samples = 4801u32;
+    let size = 4 * samples;
+    let mut bytes = wav(1);
+    bytes.truncate(44 + size as usize);
+    bytes[4..8].copy_from_slice(&(size + 36).to_le_bytes());
+    bytes[40..44].copy_from_slice(&size.to_le_bytes());
+    let out = replay(get, ready(WAV, bytes.len()), Some(bytes.clone()));
+    let ogg = attachment(&out.assets, "audio/ogg");
+    assert_eq!(
+        ruopus::decode_ogg_opus(&ogg).unwrap().0.len(),
+        samples as usize
+    );
+    bytes.pop();
+    let out = replay(get, ready(WAV, bytes.len()), Some(bytes));
+    assert!(out.assets.attached.is_empty());
+    assert_eq!(
+        out.stderr,
+        format!(
+            "Expected a complete 48 kHz stereo 16-bit PCM WAV. To collect the clip, try audio get {TASK} --voice-note.\n"
+        )
+    );
 }

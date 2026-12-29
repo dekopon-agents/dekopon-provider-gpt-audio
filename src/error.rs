@@ -42,10 +42,12 @@ pub enum Error {
         command: &'static str,
         source: Box<Error>,
     },
-    #[error("{source}. To collect the clip, try audio get {task}.")]
-    Collect { task: String, source: Box<Error> },
+    #[error("{source}. To collect the clip, try {command}.")]
+    Collect { command: String, source: Box<Error> },
     #[error("MP3 encoding failed ({0})")]
     Encode(#[from] rusty_mp3::Error),
+    #[error("Opus encoding failed ({0})")]
+    Opus(#[from] opus_pure::Error),
     #[error("Asset operation failed ({0})")]
     Asset(asset::AssetErrorCode),
     #[error("Could not write the result ({0})")]
@@ -53,9 +55,9 @@ pub enum Error {
 }
 
 impl Error {
-    pub fn collect(self, task: &str) -> Self {
+    pub fn collect(self, command: String) -> Self {
         Self::Collect {
-            task: task.into(),
+            command,
             source: Box::new(self),
         }
     }
@@ -106,7 +108,7 @@ impl Failure for Error {
             | Self::Transport(_)
             | Self::Output(_) => Code::new("upstream-failure"),
             Self::TooLarge => Code::new("response-too-large"),
-            Self::Invalid(_) | Self::Encode(_) => Code::new("response-invalid"),
+            Self::Invalid(_) | Self::Encode(_) | Self::Opus(_) => Code::new("response-invalid"),
             Self::Asset(_) => Code::new("asset-failure"),
             Self::Lost { source, .. } | Self::Collect { source, .. } => source.code(),
         }

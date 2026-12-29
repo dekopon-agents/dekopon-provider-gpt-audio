@@ -72,7 +72,7 @@ pub fn read(response: Response, call: &Call<'_>) -> Result<Answer, Error> {
         }
         Call::Generate(input) => (None, input.seed),
         Call::Speak(_) => (None, None),
-        Call::Get(id) => (Some(*id), None),
+        Call::Get(task) => (Some(task.task_id.as_str()), None),
     };
     let items = content(result)?;
     let reported = items
@@ -88,7 +88,7 @@ pub fn read(response: Response, call: &Call<'_>) -> Result<Answer, Error> {
         (Some(id), Some(expected)) if id == expected => id,
         _ => return Err(Error::Invalid("Missing or mismatched Sound task ID")),
     };
-    let clip = wav(items).map_err(|error| error.collect(task))?;
+    let clip = wav(items).map_err(|error| error.collect(call.format().collection(task)))?;
     if clip.is_none() && reported.is_none() {
         return Err(Error::Invalid("No clip or pending receipt"));
     }
