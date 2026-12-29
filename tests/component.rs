@@ -26,7 +26,7 @@ fn real_component_conforms_and_describes_cost_limits_and_delivery() {
         (
             &manifest.capabilities[1],
             "gpt-audio.get",
-            EffectKind::ReadOnly,
+            EffectKind::LocalWrite,
             RiskLevel::Low,
         ),
         (
