@@ -278,7 +278,14 @@ fn verify_requests(requests: &[dekopon_http_host::test_transport::ObservedReques
         assert_eq!(get.guest.method, "GET");
         assert!(get.guest.uri == WAV && get.sent.uri == WAV);
         assert!(get.guest.headers.is_empty() && get.guest.body.is_empty());
-        assert!(!get.sent.headers.iter().any(|h| h.name == "authorization"));
+        for name in ["authorization", "chatgpt-account-id"] {
+            assert!(
+                !get.sent
+                    .headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case(name))
+            );
+        }
     }
 }
 
@@ -423,7 +430,7 @@ fn expired_download_keeps_the_receipt_and_suggests_collection() {
 #[test]
 fn request_grant_fits_four_thousand_four_byte_characters() {
     assert!(
-        include_str!("../README.md")
+        include_str!("../examples/sound/broker.yaml")
             .lines()
             .any(|line| line.trim() == format!("maxRequestBytes: {REQUEST}"))
     );

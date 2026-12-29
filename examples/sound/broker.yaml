@@ -1,0 +1,51 @@
+apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: run/broker.sock
+strict: true
+identities:
+  - uid: 501
+    principal: dekopon-gatewayd
+    actor: { type: service, principal: dekopon-gatewayd }
+    attestor:
+      namespaces: ["drn:slack:user:t0123abcd:*"]
+principals:
+  creator:
+    subjects: [drn:slack:user:t0123abcd:u0123abcd]
+
+providers:
+  - providers/gpt-audio-provider.wasm
+secretMapPath: secret-map.yaml
+policiesPath: policies.cedar
+assets:
+  rootPath: assets
+  maxInFlightBytes: 67108864
+hostLimits:
+  maxHttpResponseBytes: 41943040
+  maxTimeoutMs: 240000
+  maxMemoryBytes: 536870912
+  maxTotalMemoryBytes: 536870912
+  fuelByCapability:
+    gpt-audio.generate: 100000000000
+    gpt-audio.get: 100000000000
+    gpt-audio.voices: 100000000000
+    gpt-audio.speak: 100000000000
+capabilities:
+  gpt-audio:
+    constraints:
+      timeoutMs: 240000
+      http:
+        allowedHosts: [chatgpt.com, "*.oaiusercontent.com"]
+        allowedMethods: [POST, GET]
+        maxRequests: 2
+        maxRequestBytes: 24576
+        maxResponseBytes: 41943040
+      asset: { attach: true }
+    capabilities:
+      gpt-audio.generate: {}
+      gpt-audio.get: {}
+      gpt-audio.voices: {}
+      gpt-audio.speak: {}
+agents:
+  studio:
+    credentials:
+      gpt-audio:
+        default: ["drn:secret:chatgpt/sound", "drn:secret:sound/download"]
