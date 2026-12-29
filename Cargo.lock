@@ -654,6 +654,8 @@ dependencies = [
  "dekopon-http-host",
  "dekopon-provider-sdk",
  "dekopon-provider-sdk-testkit",
+ "opus-pure",
+ "ruopus",
  "rusty_mp3",
  "schemars",
  "serde",
@@ -1573,6 +1575,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "opus-pure"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da4787754eb8715b77c17af519b5de1e1c37d8fdb009c5aac8ae4c14da8fa79"
+
+[[package]]
 name = "parking_lot"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1915,6 +1923,12 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "ruopus"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8afabea38fd637ea167c84d1e9a05e85774418a93010e39046c1ff7eec0040bd"
 
 [[package]]
 name = "rustc-demangle"
