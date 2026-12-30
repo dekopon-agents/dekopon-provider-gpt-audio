@@ -9,9 +9,8 @@ audio voices                       # Replace ID below with a listed voice ID.
 audio speak --voice ID --seconds 6 --voice-note "Welcome home."
 ```
 
-For pending clips, see `audio --help`. Sending a clip requires the
+For pending clips and the send command, see `audio --help`. Sending a clip requires the
 [asset](https://github.com/dekopon-agents/dekopon-provider-asset) plugin and its `asset.send` grant.
-Use the attachment's number in `asset send chat-asset:1`.
 
 ## Try the config
 
@@ -37,8 +36,8 @@ Use a broker-owned ChatGPT subscription with Sound access. For session and share
 1. **Adapt** [`broker.yaml`](examples/sound/broker.yaml), [`secret-map.yaml`](examples/sound/secret-map.yaml)
    and [`policies.cedar`](examples/sound/policies.cedar) to your gateway UID, subject, principal, agent and paths.
    Set broker ownership and mode 0600 on all three.
-   If your broker loads a directory of YAML files, keep the secret map outside it and point
-   `secretMapPath` there. Put `policies.cedar` inside and omit `policiesPath`.
+   If your broker loads a directory of YAML files, put `policies.cedar` inside and omit `policiesPath`.
+   Use absolute paths outside that directory for `secretMapPath`, `socketPath` and `assets.rootPath`.
    Give `assets.rootPath` a dedicated broker-owned directory (0700).
    **The broker empties it at startup.**
 2. **Choose a login.** If the broker already has a `chatgptSubscription` entry for `chatgpt.com`, append
@@ -50,8 +49,10 @@ Use a broker-owned ChatGPT subscription with Sound access. For session and share
 3. **Keep `drn:secret:sound/download` as a separate entry and the second default.** It lets the plugin
    fetch the finished clip without sending your login.
 4. **[Install](https://dekopon-agents.github.io/providers/ship/#install)
-   `ghcr.io/dekopon-agents/provider-gpt-audio` by its digest,** with
-   `providerSet: {lockPath: providers.lock.yaml, storePath: store}` in place of `providers:`.
+   `ghcr.io/dekopon-agents/provider-gpt-audio` by its digest.** Replace `providers:` in a single
+   `broker.yaml` with `providerSet: {lockPath: providers.lock.yaml, storePath: store}`.
+   For a configuration directory, put the provider set, lock and store in its parent directory and replace
+   `providers:` with `providerSet: {lockPath: ../providers.lock.yaml, storePath: ../store}`.
 
 For voice lookup and samples only, leave just `gpt-audio.voices` in the `studio-sound` permit.
 Grant `gpt-audio.get` alongside generation or speech so the agent can collect pending clips.
